@@ -70,6 +70,7 @@ function SpawnLogic.new(mod, render)
   self.activeMapId = nil
   self.pendingBattle = nil
   self.nextId = 1
+  self.nextSharedSeed = 1
   self.grassCache = nil
   self.eligibleCache = nil
   self.regions = {}
@@ -1697,8 +1698,9 @@ function SpawnLogic:trySpawn(game, opts)
 
   local seq = self.nextId
   self.nextId = self.nextId + 1
-  -- Stable for the entity's full lifetime (idle→alert→chase→battle→cleanup).
-  local id = string.format("wilds_of_kanto_entity_%d", seq)
+  -- A shared-field import supplies the party's canonical stable id. Ordinary
+  -- local spawns retain the existing monotonic id lifecycle.
+  local id = opts.id or string.format("wilds_of_kanto_entity_%d", seq)
 
   local hidden = Behavior.isHidden(behavior)
   local record = {
@@ -1896,20 +1898,28 @@ function SpawnLogic:trySpawnWater(game, opts)
   local occupancy = self:rebuildOccupancy(ow)
   local minWaterSep = Config.waterMinSpacing(self.mod)
 
-  local x, y, reason = Grass.pickFree(
-    ow.map, ow.entities, ow.player,
-    Config.DEFAULTS.min_player_distance, nil, zoneCells,
-    Config.DEFAULTS.max_player_distance,
-    function(r) self.state:noteReject(r) end,
-    {
-      mode = "water",
-      occupiedSpawns = self:_occupiedSpawnCoords(mapId),
-      minSeparation = minWaterSep,
-      strictSeparation = true,
-      separationMetric = "manhattan",
-      preferFar = true,
-      occupancy = occupancy,
-    })
+  local x, y, reason
+  if opts.x ~= nil and opts.y ~= nil then
+    x, y = opts.x, opts.y
+    if occupancy:isOccupied(x, y) or occupancy:isReserved(x, y) then
+      return nil, "rejected: occupied water tile"
+    end
+  else
+    x, y, reason = Grass.pickFree(
+      ow.map, ow.entities, ow.player,
+      Config.DEFAULTS.min_player_distance, nil, zoneCells,
+      Config.DEFAULTS.max_player_distance,
+      function(r) self.state:noteReject(r) end,
+      {
+        mode = "water",
+        occupiedSpawns = self:_occupiedSpawnCoords(mapId),
+        minSeparation = minWaterSep,
+        strictSeparation = true,
+        separationMetric = "manhattan",
+        preferFar = true,
+        occupancy = occupancy,
+      })
+  end
   if not x then
     -- Retry against full water cache once (still with strict spacing).
     x, y, reason = Grass.pickFree(
@@ -1950,7 +1960,11 @@ function SpawnLogic:trySpawnWater(game, opts)
   end
 
   local maxSame = WaterSpawn.maxSameSpecies(target)
-  local pick = WaterSpawn.pickForZone(self.waterZonePools, zone, {
+  local pick = opts.species and {
+    species = opts.species, level = opts.level or 1,
+    source = opts.encounterKind or "water",
+    encounterSource = opts.encounterSource or "SHARED_FIELD",
+  } or WaterSpawn.pickForZone(self.waterZonePools, zone, {
     recentSpecies = self.recentWaterSpecies,
     speciesCounts = self:_speciesCountsOnMap(mapId, true),
     maxSameSpecies = maxSame,
@@ -1981,7 +1995,7 @@ function SpawnLogic:trySpawnWater(game, opts)
   local waterAggChance = Config.get(self.mod, "water_aggressive_chance")
                       or Config.DEFAULTS.water_aggressive_chance or 0.15
   local safariActive = self:_safariActive(game, ow, mapId)
-  local behavior = Behavior.pick(species, Surface.WATER, {
+  local behavior = opts.behavior or Behavior.pick(species, Surface.WATER, {
     safari = safariActive,
     enable_idle = true,
     enable_wander = true,
@@ -2003,7 +2017,7 @@ function SpawnLogic:trySpawnWater(game, opts)
 
   local seq = self.nextId
   self.nextId = self.nextId + 1
-  local id = string.format("wilds_of_kanto_entity_%d", seq)
+  local id = opts.id or string.format("wilds_of_kanto_entity_%d", seq)
 
   local shoreDist = WaterSpawn.distanceAt(self.shoreDistance, x, y)
   local record = {
@@ -2049,7 +2063,7 @@ function SpawnLogic:trySpawnWater(game, opts)
   entity.surfaceVisualOffset = 2
   entity.waterSink = 2
   entity.hasWaterSprite = self:_entityHasCompatibleWaterSprite(entity)
-  SpawnFx.begin(entity, SpawnFx.KIND.WATER)
+  if not opts.sharedImport then SpawnFx.begin(entity, SpawnFx.KIND.WATER) end
   entity.canTriggerBattle = true
   record.facing = entity.facing
   record.canTriggerBattle = true
@@ -2498,6 +2512,7 @@ function SpawnLogic:onMapEntered(ev)
   self.targetSpawnCount = 0
   self.surfaceInfo = nil
   self.pendingBattle = nil
+  self._sharedFieldRevision = nil
 
   self:_clearMap(mapId)
   if self.overlay then self.overlay:clear() end
@@ -2529,6 +2544,11 @@ function SpawnLogic:onMapEntered(ev)
     self.state:markError(err)
     if self.hud then self.hud:markMapEnter() end
     self:_restoreVanillaEncounters("initializeForMap error")
+  elseif self._sharedFieldActive and self._sharedFieldCache
+         and self._sharedFieldCache[mapId] then
+    local applied, applyErr = self:applySharedFieldSnapshot(
+      self._sharedFieldCache[mapId])
+    if not applied then self:_warn("shared field restore: %s", tostring(applyErr)) end
   end
 end
 
@@ -2725,11 +2745,41 @@ function SpawnLogic:_spawnAt(x, y)
   return nil
 end
 
-function SpawnLogic:_startBattle(record)
+function SpawnLogic:_startBattle(record, sharedGranted)
   if not record or record.state ~= Config.STATE.AVAILABLE then
     return false
   end
   if self.pendingBattle then return false end
+
+  -- A shared encounter opens only after the hub atomically grants this exact
+  -- stable id. Two clients may touch it in one network window; only the first
+  -- claimant receives FIELD_GRANTED, while the other sees canonical removal.
+  if self._sharedFieldActive and not sharedGranted then
+    if record.sharedAggroPhase == "CONTACT" and record.sharedAggroTarget
+       and record.sharedAggroTarget ~= self._sharedLocalPlayerId then
+      return false
+    end
+    if self.pendingSharedClaim then return false end
+    local game = gameOf(self.mod)
+    local exports = game and game.mods and game.mods.exports
+    local mmo = exports and exports.rby_mmo
+    if not (mmo and type(mmo.claimSharedWildField) == "function") then
+      return false
+    end
+    local ok, claimed = pcall(mmo.claimSharedWildField, record.mapId, record.id)
+    if not (ok and claimed == true) then return false end
+    self.pendingSharedClaim = {
+      map = record.mapId, id = record.id, record = record,
+    }
+    local entity = self.entities[record.id]
+    if entity and entity.behaviorState then
+      Movement.stop(entity, "SHARED_CLAIM")
+      entity.behaviorState.battlePending = true
+      entity.behaviorState.battlePendingAt = os.clock()
+      entity.behaviorState.state = Behavior.STATE.BATTLE_PENDING
+    end
+    return true
+  end
 
   local world = self.mod.world
   if not world or not world.overworld then return false end
@@ -2796,6 +2846,13 @@ function SpawnLogic:_startBattle(record)
 
   self.pendingBattle = {
     id = record.id,
+    -- Stable rendezvous metadata for companion multiplayer mods.  The id is
+    -- the visible overworld spawn, while map/kind are enough to draw a second
+    -- member from the same encounter table without synchronising every wild
+    -- on the map yet.
+    mapId = mapId,
+    encounterKind = record.encounterKind
+      or (self.surfaceInfo and self.surfaceInfo.encounterKind) or "grass",
     species = record.species,
     level = record.level,
     behavior = record.behavior,
@@ -2851,6 +2908,508 @@ function SpawnLogic:_startBattle(record)
   self.mod.log:info("triggered wild battle: %s Lv%d (%s) id=%s",
                     record.species, record.level, tostring(record.behavior),
                     tostring(record.id))
+  return true
+end
+
+function SpawnLogic:grantSharedFieldContact(mapId, id)
+  local pending = self.pendingSharedClaim
+  if not (pending and pending.map == mapId and pending.id == id) then return false end
+  self.pendingSharedClaim = nil
+  return self:_startBattle(pending.record, true)
+end
+
+function SpawnLogic:denySharedFieldContact(mapId, id)
+  local pending = self.pendingSharedClaim
+  if not (pending and pending.map == mapId and pending.id == id) then return false end
+  self.pendingSharedClaim = nil
+  local entity = self.entities[id]
+  if entity and entity.behaviorState then
+    entity.behaviorState.battlePending = false
+    entity.behaviorState.battlePendingAt = nil
+    if pending.record.sharedAggroPhase == "CONTACT" then
+      self:_applySharedAggroPresentation({
+        id = id, target = pending.record.sharedAggroTarget, aggro = "CONTACT",
+      })
+    else
+      Behavior.clearAggro(entity)
+    end
+  end
+  return true
+end
+
+-- Read-only companion surface for a joinable wild battle.
+--
+-- A fresh table is returned every time so a consumer cannot mutate spawn
+-- bookkeeping. `mate` is rolled from the same map/kind table as the visible
+-- encounter; the consumer decides probabilistically whether to use it.
+function SpawnLogic:coopEncounterSnapshot(includeMate)
+  local pending = self.pendingBattle
+  if not pending then return nil end
+  local game = gameOf(self.mod)
+  local kind = pending.encounterKind or "grass"
+  local mate = includeMate
+    and EncounterPick.pick(self:_encDef(pending.mapId, game), nil, kind) or nil
+  return {
+    id = tostring(pending.id), mapId = pending.mapId, kind = kind,
+    species = pending.species, level = pending.level,
+    mate = mate and { species = mate.species, level = mate.level } or nil,
+  }
+end
+
+-- A renderer-free copy of the active map population for party synchronization.
+-- Entity clocks win over records while a wander step is in flight.
+function SpawnLogic:sharedFieldSnapshot(requestedMap)
+  local mapId = requestedMap or self.activeMapId
+  if not mapId then return nil end
+  if mapId ~= self.activeMapId then
+    self._sharedFieldCache = self._sharedFieldCache or {}
+    if self._sharedFieldCache[mapId] then return self._sharedFieldCache[mapId] end
+    return self:seedSharedNeighborField(mapId)
+  end
+  local out = { map = mapId, revision = self._sharedFieldRevision or 0, spawns = {} }
+  for _, id in ipairs(self.byMap[mapId] or {}) do
+    local record, entity = self.spawns[id], self.entities[id]
+    if record and record.state == Config.STATE.AVAILABLE
+       and not record.testSpawn and not record.caveScenery then
+      out.spawns[#out.spawns + 1] = {
+        id = tostring(record.id), map = mapId,
+        species = record.species, level = record.level,
+        x = (entity and entity.cellX) or record.x,
+        y = (entity and entity.cellY) or record.y,
+        facing = (entity and entity.facing) or record.facing or "down",
+        behavior = record.behavior,
+        surface = record.surface,
+        kind = record.surface == Surface.WATER and "water" or "grass",
+      }
+      local bx = entity and entity.behaviorState
+      local target = bx and bx.aggroTargetId
+      if target and Behavior.isAggressive(record.behavior) then
+        local state = bx.state
+        local aggro
+        if bx.battlePending or state == Behavior.STATE.BATTLE_PENDING then
+          aggro = "CONTACT"
+        elseif bx.chasing or state == Behavior.STATE.CHASING
+               or state == Behavior.STATE.CHASE_START then
+          aggro = "CHASE"
+        elseif state == Behavior.STATE.ALERT
+               or state == Behavior.STATE.PLAYER_DETECTED then
+          aggro = "ALERT"
+        end
+        if aggro then
+          local row = out.spawns[#out.spawns]
+          row.target, row.aggro = target, aggro
+        end
+      end
+    end
+  end
+  table.sort(out.spawns, function(a, b) return a.id < b.id end)
+  return out
+end
+
+-- Party targets supplied by MMO presence. Only the authority consumes this
+-- view; replicas receive the chosen target/phase in canonical field rows.
+function SpawnLogic:sharedAggroTargets(mapId)
+  if not (self._sharedFieldActive and self._sharedFieldAuthority) then return {} end
+  local game = gameOf(self.mod)
+  local exports = game and game.mods and game.mods.exports
+  local mmo = exports and exports.rby_mmo
+  if not (mmo and type(mmo.sharedWildTargets) == "function") then return {} end
+  local ok, raw = pcall(mmo.sharedWildTargets, mapId)
+  if not ok or type(raw) ~= "table" then return {} end
+  local out, seen = {}, {}
+  for _, row in ipairs(raw) do
+    local id = type(row.id) == "string" and row.id or nil
+    local x, y = tonumber(row.x), tonumber(row.y)
+    if id and not seen[id] and x and y and x >= 0 and y >= 0
+       and row.airborne ~= true then
+      seen[id] = true
+      out[#out + 1] = {
+        id = id, localPlayer = row.localPlayer == true,
+        player = {
+          cellX = math.floor(x), cellY = math.floor(y),
+          facing = row.facing, surfing = row.surfing == true,
+          surface = row.surfing == true and Surface.WATER or nil,
+        },
+      }
+    end
+  end
+  table.sort(out, function(a, b) return a.id < b.id end)
+  return out
+end
+
+-- Generate an unloaded-but-resident neighbor population without changing the
+-- active map's SpawnLogic state. The hub accepts this once; after that the
+-- revisioned cache, not this roll, is the party's truth.
+function SpawnLogic:seedSharedNeighborField(mapId)
+  local game = gameOf(self.mod)
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  if not (game and ow and ow.neighbors) then return nil end
+  local map
+  for _, nb in ipairs(ow.neighbors) do
+    if nb.map and nb.map.id == mapId then map = nb.map break end
+  end
+  if not map then return nil end
+  local encDef = self:_encDef(mapId, game)
+  local info = Surface.resolve(game, map, encDef)
+  if not (info and info.supported and info.encounterKind) then return nil end
+  local cells
+  if info.tileMode == "water" then cells = Grass.waterCells(map)
+  elseif info.tileMode == "walkable" then cells = Grass.caveCells(map)
+  else cells = Grass.cells(map) end
+  if not cells or #cells == 0 then return nil end
+
+  local blocked = {}
+  for _, obj in ipairs(map.def.objects or {}) do
+    if obj.x ~= nil and obj.y ~= nil then blocked[obj.x .. ":" .. obj.y] = true end
+  end
+  for _, warp in ipairs(map.def.warps or {}) do
+    if warp.x ~= nil and warp.y ~= nil then blocked[warp.x .. ":" .. warp.y] = true end
+  end
+  local target = SpawnRegions.targetCount({
+    eligibleTiles = #cells, minVisible = Config.minVisible(self.mod),
+    maxVisible = Config.maxVisible(self.mod),
+    tilesPerAdditional = Config.tilesPerAdditional(self.mod),
+    density = Config.spawnDensity(self.mod),
+    mapSpan = math.max(map.widthCells or 0, map.heightCells or 0),
+  })
+  local shuffled = {}
+  for i, cell in ipairs(cells) do shuffled[i] = cell end
+  for i = #shuffled, 2, -1 do
+    local j = math.random(i); shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+  end
+
+  local out, used = { map = mapId, revision = 0, spawns = {} }, {}
+  for _, cell in ipairs(shuffled) do
+    if #out.spawns >= target then break end
+    local key = cell.x .. ":" .. cell.y
+    local separated = not blocked[key]
+    for _, prior in ipairs(used) do
+      if Grass.chebyshev(cell.x, cell.y, prior.x, prior.y)
+           < SpawnRegions.minSeparation() then separated = false break end
+    end
+    if separated then
+      local pick = EncounterPick.pick(encDef, nil, info.encounterKind)
+      if pick then
+        local behavior = Behavior.pick(pick.species, info.surface, {
+          enable_idle = true, enable_wander = true,
+          enable_aggressive = Config.get(self.mod, "enable_aggressive") ~= false,
+          enable_hidden = Config.get(self.mod, "enable_hidden") ~= false,
+          enable_water_aggressive = Config.get(self.mod, "enable_aggressive") ~= false,
+          hiddenCaveAvailable = info.surface == Surface.CAVE,
+        })
+        local id = "wf_" .. tostring(self.nextSharedSeed)
+        self.nextSharedSeed = self.nextSharedSeed + 1
+        out.spawns[#out.spawns + 1] = {
+          id = id, map = mapId, species = pick.species, level = pick.level,
+          x = cell.x, y = cell.y,
+          facing = ({ "down", "up", "left", "right" })[math.random(4)],
+          behavior = behavior, surface = info.surface,
+          kind = info.encounterKind == "water" and "water" or "grass",
+        }
+        used[#used + 1] = cell
+      end
+    end
+  end
+  self._sharedFieldCache = self._sharedFieldCache or {}
+  self._sharedFieldCache[mapId] = out
+  return out
+end
+
+function SpawnLogic:sharedNeighborMaps()
+  local out = {}
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  for _, nb in ipairs((ow and ow.neighbors) or {}) do
+    if nb.map and nb.map.id then out[#out + 1] = nb.map.id end
+  end
+  return out
+end
+
+-- Add visual-only wilds to the engine's proven neighbor ghost surface. The
+-- engine owns nb.ox/nb.oy and therefore the exact seam transform.
+function SpawnLogic:syncSharedFieldGhosts()
+  if not self._sharedFieldActive then return end
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  if not (ow and ow.neighbors and ow.ghosts) then return end
+  for i = #ow.ghosts, 1, -1 do
+    if ow.ghosts[i].wildsSharedFieldGhost then table.remove(ow.ghosts, i) end
+  end
+  self._sharedGhostEntities = self._sharedGhostEntities or {}
+  local liveKeys = {}
+  local game = gameOf(self.mod)
+  for _, nb in ipairs(ow.neighbors) do
+    local snapshot = self._sharedFieldCache and self._sharedFieldCache[nb.map.id]
+    local peers = {}
+    for _, row in ipairs((snapshot and snapshot.spawns) or {}) do
+      if not Behavior.isHidden(row.behavior) then
+        local key = nb.map.id .. ":" .. row.id
+        liveKeys[key] = true
+        local entity = self._sharedGhostEntities[key]
+        if not entity then
+          local record = {
+            id = row.id, mapId = nb.map.id, species = row.species,
+            level = row.level, x = row.x, y = row.y, facing = row.facing,
+            behavior = row.behavior, surface = row.surface,
+            encounterKind = row.kind, visibleSprite = true,
+            hiddenEncounter = false, state = Config.STATE.AVAILABLE,
+          }
+          local ok, made = pcall(self.render.makeEntity, self.render, game, record)
+          if ok then entity = made; self._sharedGhostEntities[key] = entity end
+        end
+        if entity then
+          entity.cellX, entity.cellY = row.x, row.y
+          entity.px, entity.py = row.x * 16, row.y * 16
+          entity.facing = row.facing
+          entity.canTriggerBattle = false
+          entity.wildsSharedFieldGhost = true
+          peers[#peers + 1] = entity
+          ow.ghosts[#ow.ghosts + 1] = {
+            npc = entity, map = nb.map, ox = nb.ox, oy = nb.oy,
+            peers = peers, wildsSharedFieldGhost = true,
+          }
+        end
+      end
+    end
+  end
+  for key in pairs(self._sharedGhostEntities) do
+    if not liveKeys[key] then self._sharedGhostEntities[key] = nil end
+  end
+end
+
+local function sharedIdentity(record, row)
+  return record and record.species == row.species
+    and record.level == row.level and record.behavior == row.behavior
+    and record.surface == row.surface
+end
+
+function SpawnLogic:_applySharedAggroPresentation(row)
+  local entity = self.entities[row.id]
+  local bx = entity and entity.behaviorState
+  if not bx then return end
+  local previous = bx.sharedAggroPhase
+  bx.sharedAggroPhase = row.aggro
+  bx.aggroTargetId = row.target
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+
+  if row.aggro == "ALERT" then
+    Movement.stop(entity, "SHARED_ALERT")
+    bx.playerDetected, bx.sightDisabled = true, true
+    bx.chasing, bx.chaseReady = false, false
+    bx.state = Behavior.STATE.ALERT
+    entity.alertIcon = true
+    if previous ~= "ALERT" and ow and not ow.emote and not ow.engaging then
+      ow.emote = { npc = entity, frames = 60, onDone = function() end }
+    end
+  elseif row.aggro == "CHASE" then
+    bx.playerDetected, bx.sightDisabled = true, true
+    bx.chasing, bx.chaseReady = true, true
+    bx.state = Behavior.STATE.CHASING
+    entity.alertIcon = false
+  elseif row.aggro == "CONTACT" then
+    Movement.stop(entity, "SHARED_CONTACT")
+    bx.playerDetected, bx.sightDisabled = true, true
+    bx.chasing, bx.battlePending = false, true
+    bx.state = Behavior.STATE.BATTLE_PENDING
+    entity.alertIcon = false
+  elseif previous then
+    Behavior.clearAggro(entity)
+    bx.sharedAggroPhase = nil
+  end
+  if row.aggro ~= "ALERT" and ow and ow.emote and ow.emote.npc == entity then
+    ow.emote = nil
+  end
+end
+
+function SpawnLogic:_acceptSharedAggroContact(row, localPlayerId)
+  if row.aggro ~= "CONTACT" or row.target ~= localPlayerId then return false end
+  local record = self.spawns[row.id]
+  if not record or record.state ~= Config.STATE.AVAILABLE then return false end
+  local game = gameOf(self.mod)
+  local exports = game and game.mods and game.mods.exports
+  local mmo = exports and exports.rby_mmo
+  if not (mmo and type(mmo.canAcceptSharedWildContact) == "function") then
+    return false
+  end
+  local ok, accepted = pcall(mmo.canAcceptSharedWildContact,
+    record.mapId, record.id, row.target)
+  if not (ok and accepted == true) then return false end
+  return self:_startBattle(record) == true
+end
+
+-- A canonical row may legitimately land on a cell occupied only on this
+-- client (most commonly the replica's trainer). Keep the row canonical, but
+-- defer its local materialization/move until that transient obstruction has
+-- cleared. This avoids both partial snapshot failure and overlapping blocking
+-- entities without inventing a different local population.
+function SpawnLogic:_applySharedFieldRow(row, game)
+  local record, entity = self.spawns[row.id], self.entities[row.id]
+  local occupancy = self:rebuildOccupancy()
+  local moved = record and entity
+    and (record.x ~= row.x or record.y ~= row.y or entity.facing ~= row.facing)
+  if moved and occupancy then
+    local occupied = occupancy.isOccupied
+      and occupancy:isOccupied(row.x, row.y, entity)
+    local reserved = occupancy.isReserved
+      and occupancy:isReserved(row.x, row.y, entity)
+    if occupied or reserved then return false, "occupied" end
+  end
+
+  if record and entity then
+    if moved then
+      if self.occupancy then self.occupancy:releaseEntity(entity) end
+      record.x, record.y, record.facing = row.x, row.y, row.facing
+      local adjacent = math.abs((entity.cellX or row.x) - row.x)
+                     + math.abs((entity.cellY or row.y) - row.y) == 1
+      local walking = false
+      if not self._sharedFieldAuthority and adjacent then
+        Movement.stop(entity, "SHARED_FIELD")
+        walking = Movement.beginStep(entity, row.x, row.y,
+          { facing = row.facing, duration = 0.42 }) == true
+      end
+      if not walking then
+        Movement.stop(entity, "SHARED_FIELD")
+        entity.cellX, entity.cellY = row.x, row.y
+        entity.px, entity.py = row.x * 16, row.y * 16
+        entity.targetX, entity.targetY = nil, nil
+        entity.facing = row.facing
+      end
+    end
+    return true
+  end
+
+  local opts = {
+    id = row.id, x = row.x, y = row.y,
+    species = row.species, level = row.level, behavior = row.behavior,
+    encounterKind = row.kind, force = true,
+    readinessProbe = true, sharedImport = true,
+  }
+  local created, err
+  if row.surface == Surface.WATER then
+    created, err = self:trySpawnWater(game, opts)
+  else
+    created, err = self:trySpawn(game, opts)
+  end
+  return created ~= nil, err
+end
+
+function SpawnLogic:retrySharedFieldDeferred()
+  local mapId = self.activeMapId
+  local deferred = self._sharedFieldDeferred
+    and self._sharedFieldDeferred[mapId]
+  if not deferred then return 0 end
+  local game = gameOf(self.mod)
+  local remaining, applied = {}, 0
+  local contacts = {}
+  for id, row in pairs(deferred) do
+    local ok = self:_applySharedFieldRow(row, game)
+    if ok then
+      applied = applied + 1
+      if not self._sharedFieldAuthority then
+        self:_applySharedAggroPresentation(row)
+        if row.aggro == "CONTACT" and row.target == self._sharedLocalPlayerId then
+          contacts[#contacts + 1] = row
+        end
+      end
+    else
+      remaining[id] = row
+    end
+  end
+  self._sharedFieldDeferred[mapId] = next(remaining) and remaining or nil
+  if applied > 0 then
+    self:rebuildOccupancy()
+    self:_recountRegions()
+  end
+  for _, row in ipairs(contacts) do
+    if self:_acceptSharedAggroContact(row, self._sharedLocalPlayerId) then break end
+  end
+  return applied
+end
+
+-- Reconcile one canonical population without rebuilding unchanged entities.
+-- This is what keeps half-second movement snapshots from looking like spawns.
+function SpawnLogic:applySharedFieldSnapshot(snapshot)
+  if type(snapshot) ~= "table" or type(snapshot.spawns) ~= "table" then
+    return false, "invalid snapshot"
+  end
+  local mapId = snapshot.map
+  self._sharedFieldCache = self._sharedFieldCache or {}
+  self._sharedFieldCache[mapId] = snapshot
+  if mapId ~= self.activeMapId then return true, "cached" end
+  local revision = tonumber(snapshot.revision) or 0
+  if revision < (self._sharedFieldRevision or 0) then return true, "stale" end
+  self._sharedFieldAuthority = snapshot.localAuthority == true
+  self._sharedLocalPlayerId = snapshot.localPlayerId
+
+  local wanted = {}
+  for _, row in ipairs(snapshot.spawns) do wanted[row.id] = row end
+  if self.pendingSharedClaim and self.pendingSharedClaim.map == mapId
+     and not wanted[self.pendingSharedClaim.id] then
+    self.pendingSharedClaim = nil
+  end
+  local remove = {}
+  for _, id in ipairs(self.byMap[mapId] or {}) do
+    local record = self.spawns[id]
+    local row = wanted[id]
+    if record and (not row or not sharedIdentity(record, row)) then
+      remove[#remove + 1] = id
+    end
+  end
+  for _, id in ipairs(remove) do self:_despawn(id, true) end
+
+  local game = gameOf(self.mod)
+  local deferred = {}
+  local contacts = {}
+  for _, row in ipairs(snapshot.spawns) do
+    local applied = self:_applySharedFieldRow(row, game)
+    if not applied then deferred[row.id] = row end
+    if applied and self.spawns[row.id] then
+      self.spawns[row.id].sharedAggroTarget = row.target
+      self.spawns[row.id].sharedAggroPhase = row.aggro
+    end
+    if applied and not self._sharedFieldAuthority then
+      self:_applySharedAggroPresentation(row)
+      if row.aggro == "CONTACT" and row.target == snapshot.localPlayerId then
+        contacts[#contacts + 1] = row
+      end
+    end
+  end
+  self._sharedFieldDeferred = self._sharedFieldDeferred or {}
+  self._sharedFieldDeferred[mapId] = next(deferred) and deferred or nil
+  self:rebuildOccupancy()
+  self:_recountRegions()
+  self._sharedFieldActive = true
+  self._sharedFieldRevision = revision
+  for _, row in ipairs(contacts) do
+    if self:_acceptSharedAggroContact(row, snapshot.localPlayerId) then break end
+  end
+  if next(deferred) then return true, "deferred" end
+  return true
+end
+
+function SpawnLogic:removeSharedFieldSpawn(id)
+  if self.spawns[id] then self:_despawn(id, true); self:_recountRegions() end
+  return true
+end
+
+function SpawnLogic:clearSharedField()
+  self._sharedFieldActive = false
+  self._sharedFieldAuthority = nil
+  self._sharedLocalPlayerId = nil
+  self.pendingSharedClaim = nil
+  self._sharedFieldRevision = nil
+  self._sharedFieldCache = {}
+  self._sharedFieldDeferred = {}
+  self._sharedGhostEntities = {}
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  if ow and ow.ghosts then
+    for i = #ow.ghosts, 1, -1 do
+      if ow.ghosts[i].wildsSharedFieldGhost then table.remove(ow.ghosts, i) end
+    end
+  end
   return true
 end
 
@@ -2962,6 +3521,10 @@ function SpawnLogic:onStepped(ev)
     return
   end
 
+  -- Retry canonical placements after the player's completed step has vacated
+  -- any client-local obstruction. A still-occupied row simply stays deferred.
+  if self._sharedFieldActive then self:retrySharedFieldDeferred() end
+
   if not self.state.initialized and ow and ow.map then
     local game = gameOf(self.mod)
     local ok, err = pcall(self.initializeForMap, self, ev.mapId, game)
@@ -2991,7 +3554,9 @@ function SpawnLogic:onStepped(ev)
   self.stepsOnMap = self.stepsOnMap + 1
 
   if ow then
-    self:_despawnFar(ow)
+    -- A shared field is a persistent party/map population. Distance from the
+    -- authority's trainer must not delete a spawn still beside the replica.
+    if not self._sharedFieldActive then self:_despawnFar(ow) end
     self:_wander(ow)
   end
 
@@ -2999,6 +3564,7 @@ function SpawnLogic:onStepped(ev)
 
   local every = Config.refillSteps(self.mod)
   if self.stepsOnMap % every == 0 then
+    if self._sharedFieldActive and not self._sharedFieldAuthority then return end
     local game = gameOf(self.mod)
     if game then
       local surface = self.surfaceInfo and self.surfaceInfo.surface
@@ -3053,6 +3619,7 @@ end
 
 function SpawnLogic:onBattleEnded()
   self.pendingBattle = nil
+  self.pendingSharedClaim = nil
 end
 
 function SpawnLogic:onCollision(allowed, ctx)

@@ -189,6 +189,7 @@ return function(mod)
     -- installed AFTER our handler returns.  Defer the restore + reinstall
     -- to the first game step so all external mods have loaded.
     pcall(function() follower:processPendingExternalModCleanup() end)
+    pcall(function() logic:syncSharedFieldGhosts() end)
   end)
 
   mod.events:on("battle.ended", function()
@@ -413,6 +414,15 @@ return function(mod)
   mod.exports.resolveFollowerSprite = function(opts)
     return follower.spriteService:resolveFollowerSprite(opts or {})
   end
+  mod.exports.convoySnapshot = function(game)
+    return follower.control:convoySnapshot(game, game and game.overworld)
+  end
+  mod.exports.spawnRemoteFollower = function(game, spec)
+    return follower.control:spawnRemoteFollower(game, spec)
+  end
+  mod.exports.removeRemoteFollower = function(game, npc)
+    return follower.control:removeRemoteFollower(game, npc)
+  end
   mod.exports.hud = hud
   mod.exports.overlay = overlay
   mod.exports.devOverlay = devOverlay
@@ -426,6 +436,28 @@ return function(mod)
   mod.exports.installHooks = installHooks
   mod.exports.canSuppressVanilla = function() return logic:canSuppressVanilla() end
   mod.exports.spawnSystemState = function() return logic.state:snapshot() end
+  mod.exports.coopEncounterSnapshot = function(includeMate)
+    return logic:coopEncounterSnapshot(includeMate)
+  end
+  mod.exports.sharedFieldSnapshot = function(mapId)
+    return logic:sharedFieldSnapshot(mapId)
+  end
+  mod.exports.sharedNeighborMaps = function() return logic:sharedNeighborMaps() end
+  mod.exports.applySharedFieldSnapshot = function(snapshot)
+    return logic:applySharedFieldSnapshot(snapshot)
+  end
+  mod.exports.removeSharedFieldSpawn = function(id)
+    return logic:removeSharedFieldSpawn(id)
+  end
+  mod.exports.grantSharedFieldContact = function(mapId, id)
+    return logic:grantSharedFieldContact(mapId, id)
+  end
+  mod.exports.denySharedFieldContact = function(mapId, id)
+    return logic:denySharedFieldContact(mapId, id)
+  end
+  mod.exports.clearSharedField = function()
+    return logic:clearSharedField()
+  end
   mod.exports.hudSnapshot = function() return Diagnostics.hudSnapshot(logic) end
   mod.exports.hudLines = function() return Diagnostics.hudLines(logic) end
   mod.exports.testSpawn = function(species, opts) return logic:testSpawn(species, opts) end

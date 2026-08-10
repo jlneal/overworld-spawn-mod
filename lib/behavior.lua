@@ -808,6 +808,21 @@ local function resetAggro(bx, t)
   bx.nextActionAt = (t or now()) + 1.5
 end
 
+-- Shared-field authority lost its canonical party target (map change,
+-- disconnect, or the target became busy). Return the ordinary aggressive
+-- state machine to search without leaving a phantom chase armed.
+function Behavior.clearAggro(entity)
+  if not (entity and entity.behaviorState) then return false end
+  Movement.stop(entity, Movement.STATE.IDLE)
+  resetAggro(entity.behaviorState, now())
+  entity.behaviorState.aggroTargetId = nil
+  entity.behaviorState.aggroTargetLocal = nil
+  entity.sharedAggroCandidateId = nil
+  entity.sharedAggroCandidateLocal = nil
+  entity.alertIcon = false
+  return true
+end
+
 local function enterDetected(entity, bx, player)
   bx.playerDetected = true
   bx.sightDisabled = true

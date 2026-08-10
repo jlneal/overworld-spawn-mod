@@ -562,6 +562,21 @@ mode is active via luminance-based shading:
 
 ## 1.11.1
 
+### Convoy congestion policy and cadence
+
+- Added **Follower Stacking: Allow / Disallow** (default Disallow) to Mod
+  Settings and `START → OPTIONS → Poke Followers EX`
+- Disallow holds followers while the passable trainer reverses through them,
+  then resumes in nearest-first physical order without follower overlap
+- Allow retains party-slot order and permits overlap/pass-through only where
+  congestion requires it
+- Reordered trains now schedule movement in physical front-to-back order, so
+  every member releases on the same cadence without a gap between ranks
+- Switching Follower Stacking modes now changes policy in place, preserving
+  follower objects, positions, in-flight animation, and visibility instead of
+  removing and rebuilding the convoy
+- A hidden doorway queue or roster rebuild resets temporary physical ordering
+
 ### Fix Poke Followers EX OPTIONS menu follower settings path
 
 - Root cause: Gen1Recomp has **no** `mod.options:set` (only `define`/`get`).
@@ -572,7 +587,8 @@ mode is active via luminance-based shading:
   (no duplicated logic/follower/ambient notify path)
 - ListMenu navigation uses close-then-push so parent is not left stale under
   child (`ListMenu:close` only pops when it is stack top)
-- Control Mode, Trainer Trail, and Followers (0–6) share that path
+- Control Mode, Trainer Trail, Followers (0–6), and Follower Stacking share
+  that path
 - Regression tests simulate the real ListMenu choose → child → apply flow
   (`tests/settings_menus_listmenu_path_unit_test.lua`)
 

@@ -95,6 +95,17 @@ return {
     description = "Number of additional party Pokémon following the active leader.",
   },
   {
+    key = "follower_stacking",
+    label = "Follower Stack",
+    type = "choice",
+    default = "disallow",
+    choices = {
+      { "Allow", "allow" },
+      { "Disallow", "disallow" },
+    },
+    description = "Allow followers to overlap when needed to preserve party order, or disallow overlap and temporarily use nearest-first physical order in tight reversals.",
+  },
+  {
     key = "spawn_density",
     label = "Spawn Amount",
     type = "choice",

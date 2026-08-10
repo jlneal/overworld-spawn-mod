@@ -170,7 +170,8 @@ available), and with Sprite Style HGSS/PokeMMO / Poke Followers / Pokedex.
 
 1. Red / Blue / Yellow with **only** Wilds installed: game boots to overworld.
 2. Party submenu FOLLOWER selects a healthy mon; FOLLOWING marks active.
-3. Mod Settings: Control Mode, Trainer Trail, Followers 0–6 apply live.
+3. Mod Settings: Control Mode, Trainer Trail, Followers 0–6, and Follower
+   Stacking (Allow / Disallow) apply live.
 4. Trainer control + count 1: one follower behind the player.
 5. Pokémon control + Trainer Trail: player is mon, trainer trails.
 6. Follower Count 3 / 6: pack trailers; no duplicate entities.
@@ -178,6 +179,11 @@ available), and with Sprite Style HGSS/PokeMMO / Poke Followers / Pokedex.
 8. Bike / Surf: no crash, no leftover trailers; return to land restores.
 9. Talk once on primary follower; Yellow Pikachu keeps vanilla talk when relevant.
 10. Legacy Followers EX / PokéPC: migration warning; prefer disabling them.
+11. In a one-wide corridor, reverse through a six-member convoy. Disallow keeps
+    followers separate and resumes nearest-first without a cadence gap; Allow
+    preserves party order and permits overlap instead of deadlocking.
+12. Switch Follower Stacking in both directions while the convoy is visible
+    and moving; no follower disappears, respawns, or resets its animation.
 
 ## PokeMMO walk animation
 

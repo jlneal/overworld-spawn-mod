@@ -21,6 +21,7 @@ local modOptions = {
     follow_control = "trainer",
     trainer_trail = false,
     follower_count = 1,
+    follower_stacking = "disallow",
     sprite_style = "pokemmo",
   },
 }
@@ -189,6 +190,13 @@ menus:_applyTrainerTrail(game, true)
 eq(modOptions.overworld_wild_spawns.trainer_trail, true, "trainer trail option")
 eq(handlerCalls[#handlerCalls].key, "trainer_trail", "trail uses shared handler")
 eq(settings:engineMode(game), "lead_trainer", "trail on → lead_trainer")
+
+handlerCalls = {}
+menus:_applyFollowerStacking(game, "allow")
+eq(modOptions.overworld_wild_spawns.follower_stacking, "allow",
+   "follower stacking option")
+eq(handlerCalls[#handlerCalls].key, "follower_stacking",
+   "stacking uses shared handler")
 
 if failures > 0 then
   io.stderr:write(failures .. " failure(s)\n")

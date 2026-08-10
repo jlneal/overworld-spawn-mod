@@ -394,6 +394,13 @@ function Follower:onOptionsChanged(payload)
   if not payload then return end
   local key = payload.key
   self.settings:onOptionsChanged(payload)
+  if key == "follower_stacking" then
+    -- No roster, leader or art changed. Applying this through syncAll would
+    -- visibly despawn and reconstruct the convoy; update the movement policy
+    -- in place and preserve the live follower objects instead.
+    if self.control then self.control:onOptionsChanged(payload) end
+    return
+  end
   if key == "follow_control" or key == "trainer_trail" or key == "follower_count"
       or key == "sprite_style" then
     local game = self.mod and self.mod.world and self.mod.world.game

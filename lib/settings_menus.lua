@@ -334,18 +334,24 @@ function SettingsMenus:_applyFollowerCount(game, value)
   self:_setOption("follower_count", n, game)
 end
 
+function SettingsMenus:_applyFollowerStacking(game, value)
+  value = tostring(value):lower() == "allow" and "allow" or "disallow"
+  self:_setOption("follower_stacking", value, game)
+end
+
 function SettingsMenus:_openFollowersRoot(game)
   local mod = self.mod
   local menus = self
   local control = optGet(mod, "follow_control", "trainer")
   local trail = optGet(mod, "trainer_trail", false) == true
   local count = tonumber(optGet(mod, "follower_count", 1)) or 1
-
   local countChoices = {}
   for i = 0, 6 do
     countChoices[#countChoices + 1] = { label = tostring(i), value = i }
   end
-
+  local stacking = tostring(optGet(mod, "follower_stacking", "disallow"))
+  self:_menuLog("open root control=%s trail=%s count=%s stacking=%s",
+                tostring(control), tostring(trail), tostring(count), stacking)
   local items = {
     {
       label = "CONTROL",
@@ -379,6 +385,18 @@ function SettingsMenus:_openFollowersRoot(game)
       current = count,
       right = tostring(count),
       apply = function(v) menus:_applyFollowerCount(game, v) end,
+    },
+    {
+      label = "FOLLOWER STACK",
+      stepper = true,
+      wrap = true,
+      choices = {
+        { label = "ALLOW", value = "allow" },
+        { label = "DISALLOW", value = "disallow" },
+      },
+      current = stacking,
+      right = stacking:upper(),
+      apply = function(v) menus:_applyFollowerStacking(game, v) end,
     },
     { label = "CANCEL", onSelect = function() end },
   }
@@ -729,6 +747,16 @@ function SettingsMenus:register()
         end)
     end,
   })
+  mod.content.screens:register(SettingsMenus.SCREEN_FOLLOWERS .. ":stacking", {
+    new = function(game)
+      return menus:_openChoice(game, "FOLLOWER STACK", {
+        { label = "ALLOW", value = "allow" },
+        { label = "DISALLOW", value = "disallow" },
+      }, tostring(optGet(mod, "follower_stacking", "disallow")), function(v)
+        menus:_applyFollowerStacking(game, v)
+      end)
+    end,
+  })
   mod.content.screens:register(SettingsMenus.SCREEN_WILDS, {
     new = function(game) return menus:_openWildsRoot(game) end,
   })
@@ -962,7 +990,7 @@ end
 
 -- Keys shown in each submenu (for tests / docs).
 SettingsMenus.FOLLOWERS_OPTION_KEYS = {
-  "follow_control", "trainer_trail", "follower_count",
+  "follow_control", "trainer_trail", "follower_count", "follower_stacking",
 }
 SettingsMenus.WILDS_OPTION_KEYS = {
   "enabled", "spawn_density", "random_encounters", "water_spawns",

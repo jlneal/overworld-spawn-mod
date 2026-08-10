@@ -68,6 +68,7 @@ modules.debug_log = {
 local Constants = V.require("follower/constants")
 local State = V.require("follower/state")
 local Selection = V.require("follower/selection")
+local ControlEngine = V.require("follower/control_engine")
 local Compatibility = V.require("follower/compatibility")
 local Lifecycle = V.require("follower/lifecycle")
 local Follower = V.require("follower/init")
@@ -165,6 +166,111 @@ do
   -- for that key, falls through to first healthy
   active = selection:getActiveFollowerMon(game, true)
   eq(active.species, "PIDGEY", "first healthy fallback species")
+
+  local originalKey = state.selectedMonKey
+  local reconciled, reconciledSlot = selection:reconcile(game)
+  eq(reconciled, healthy, "reconcile returns temporary healthy stand-in")
+  eq(reconciledSlot, 2, "temporary stand-in uses its party slot")
+  eq(state.selectedMonKey, originalKey, "fainted selection identity is preserved")
+  eq(state.selectedSlot, 1, "fainted selection slot is preserved")
+
+  local control = ControlEngine.new(V.mod, { selection = selection, game = game })
+  control.followerCount = function() return 6 end
+  control._isYellow = function() return false end
+  local trail = control:partyTrailMons(game)
+  eq(#trail, 1, "fainted lead is temporarily omitted from convoy")
+  eq(trail[1].mon, healthy, "healthy stand-in occupies visible front")
+
+  fainted.hp = 8
+  reconciled, reconciledSlot = selection:reconcile(game)
+  eq(reconciled, fainted, "revived selection returns to convoy lead")
+  eq(reconciledSlot, 1, "revived selection returns to original slot")
+  eq(state.selectedMonKey, originalKey, "revive does not rewrite selection identity")
+  trail = control:partyTrailMons(game)
+  eq(#trail, 2, "revived lead returns to convoy")
+  eq(trail[1].mon, fainted, "revived lead restores original convoy position")
+  eq(trail[2].mon, healthy, "existing follower shifts back behind revived lead")
+
+  local snapshot = control:convoySnapshot(game, {
+    pokepcTrailers = {
+      { pokepcTrailerKind = "mon", pokepcMon = fainted,
+        cellX = 5, cellY = 6, facing = "left" },
+      { pokepcTrailerKind = "mon", pokepcMon = healthy,
+        cellX = 4, cellY = 6, targetX = 3, targetY = 6,
+        facing = "left", moving = true, hopStep = true, stepFrames = 8 },
+      { pokepcTrailerKind = "trainer", cellX = 2, cellY = 6 },
+    },
+  })
+  eq(#snapshot, 2, "convoy snapshot contains only visible Pokémon")
+  eq(snapshot[1].species, "RATTATA", "snapshot carries display species")
+  eq(snapshot[1].x, 5, "idle follower reports its occupied cell")
+  eq(snapshot[2].x, 3, "moving follower reports its destination")
+  eq(snapshot[2].hop, true, "snapshot preserves ledge-hop animation state")
+  eq(snapshot[2].fast, true, "snapshot preserves follower step pace")
+  check(snapshot[1].hp == nil and snapshot[1].level == nil
+        and snapshot[1].nickname == nil,
+        "snapshot omits private gameplay fields")
+
+  local function map(id)
+    return { id = id, inBounds = function(_, x, y)
+      return x >= 0 and x < 10 and y >= 0 and y < 10
+    end }
+  end
+  local current, previous = map("ROUTE_2"), map("VIRIDIAN_CITY")
+  local six = {}
+  for i = 1, 6 do
+    six[i] = { pokepcTrailerKind = "mon", pokepcMon = healthy,
+      cellX = 5, cellY = (i == 1) and 1 or (8 + i), facing = "up" }
+  end
+  local seam = control:convoySnapshot(game, {
+    map = current, pokepcTrailers = six, _wildsFollowerSeamActive = true,
+    neighbors = { { map = previous, ox = 0, oy = 160 } },
+  })
+  eq(#seam, 6, "a seam snapshot retains the full six-member convoy")
+  eq(seam[1].map, "ROUTE_2", "the crossed lead is tagged with the new map")
+  eq(seam[2].map, "VIRIDIAN_CITY",
+     "a straggler is tagged with the connected map it still occupies")
+  eq(seam[6].map, "VIRIDIAN_CITY",
+     "the tail remains on that connected map until it physically crosses")
+  eq(seam[2].y, 0,
+     "stitched coordinates are converted back to the straggler map's cells")
+
+  local oldNpc = package.loaded["src.world.NPC"]
+  local oldRenderer = package.loaded["src.render.SpriteRenderer"]
+  local npcMethods = {
+    update = function() end,
+    pose = function(self)
+      return self.sprite, self.px, self.py, self.facing, 0, false
+    end,
+  }
+  package.loaded["src.world.NPC"] = {
+    new = function(_, _, def)
+      return setmetatable({ id = def.name, cellX = def.x, cellY = def.y,
+        px = def.x * 16, py = def.y * 16, facing = "down" },
+        { __index = npcMethods })
+    end,
+    walkPhase = function() return 0 end,
+  }
+  package.loaded["src.render.SpriteRenderer"] = {
+    new = function(def) return { def = def } end,
+  }
+  game.data = {}
+  game.overworld = { map = { id = "PALLET" }, npcs = {}, entities = {} }
+  local remote = control:spawnRemoteFollower(game, {
+    species = "PIKACHU", x = 8, y = 9, facing = "right",
+  })
+  check(remote ~= nil, "Wilds constructs a remote MMO follower")
+  eq(remote.mmoRemoteFollower, true, "remote follower is explicitly marked")
+  eq(remote.pokepcTrailer, false, "remote follower is outside the local convoy")
+  eq(remote.passable, true, "remote follower cannot block either player")
+  eq(#game.overworld.npcs, 1, "remote follower enters the overworld NPC list")
+  eq(#game.overworld.entities, 1, "remote follower enters the draw list")
+  check(control:removeRemoteFollower(game, remote),
+        "companion owner can remove its remote follower")
+  eq(#game.overworld.npcs, 0, "remote removal clears the NPC list")
+  eq(#game.overworld.entities, 0, "remote removal clears the draw list")
+  package.loaded["src.world.NPC"] = oldNpc
+  package.loaded["src.render.SpriteRenderer"] = oldRenderer
 
   game.save.party = {}
   check(selection:getActiveFollowerMon(game, true) == nil, "empty party → nil")
