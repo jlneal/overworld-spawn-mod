@@ -482,6 +482,62 @@ do
         "TC-5 follower is stationary after completing the hop")
   check(hopTrailers[1].hopStep == nil,
         "TC-5 follower clears hop state only after landing")
+
+  -- Live regression: with a stable but reservation-blocked goal, the route
+  -- picker can walk a follower around a multi-cell ring forever.  This is not
+  -- the immediate A-B-A reversal covered above; the follower revisits its
+  -- starting cell only after traversing several distinct cells.  One direct
+  -- corrective reversal remains valid, but a longer closed route must settle
+  -- and wait for the reservation to change.
+  local ringMap = makeMap("ROUTE_RING_TRAP", "OVERWORLD")
+  ringMap.cellTile = function() return 0 end
+  local ringCells = {
+    ["1,1"] = true, ["2,1"] = true, ["3,1"] = true,
+    ["3,2"] = true, ["3,3"] = true, ["2,3"] = true,
+    ["1,3"] = true, ["1,2"] = true, ["2,2"] = true,
+  }
+  ringMap.isWalkableCell = function(_, x, y)
+    return ringCells[tostring(x) .. "," .. tostring(y)] == true
+  end
+  local ringFollower = makeTrailer(1, party[1], 1, 1)
+  ringFollower.facing = "right"
+  local ringOw = {
+    map = ringMap,
+    player = { cellX = 2, cellY = 2, facing = "down" },
+    npcs = { ringFollower }, entities = { ringFollower },
+    pokepcTrailers = { ringFollower },
+    pokepcTrailCells = { { x = 2, y = 2 } },
+    pokepcTrailHead = { x = 2, y = 2 },
+    _wildsFollowerTrailSurface = "land",
+  }
+  local function ringCellFree(x, y)
+    if x == 2 and y == 2 then return false end
+    -- Model the moving convoy reservation directly behind this follower.
+    -- It forces the alternate route to continue around the ring instead of
+    -- reducing immediately to the separately-covered A-B-A case.
+    return not (x == ringFollower._wildsLastStepFromX
+                and y == ringFollower._wildsLastStepFromY)
+  end
+  local ringVisited = { ["1,1"] = true }
+  local ringRepeated, ringStopped = false, false
+  for _ = 1, 16 do
+    local started = reverseEngine:_assignTrailerStep(
+      reverseGame, ringOw, ringFollower, 2, 2, "land", "party_trailer",
+      1, "down", ringCellFree)
+    if not started then
+      ringStopped = true
+      break
+    end
+    ControlEngine.advanceTrailerStep(ringFollower, ringMap, ringOw.entities)
+    local key = tostring(ringFollower.cellX) .. "," .. tostring(ringFollower.cellY)
+    if ringVisited[key] then
+      ringRepeated = true
+      break
+    end
+    ringVisited[key] = true
+  end
+  check(ringStopped and not ringRepeated,
+        "TC-5 stable blocked goal cannot create a multi-cell route cycle")
   package.loaded["src.world.Collision"] = previousCollision
 end
 

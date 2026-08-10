@@ -1269,7 +1269,30 @@ local function placeTrailerAt(npc, x, y, facing)
   npc._wildsLastStepGoalX, npc._wildsLastStepGoalY = nil, nil
   npc._wildsAssignedGoalX, npc._wildsAssignedGoalY = nil, nil
   npc._wildsReverseStreak = 0
+  npc._wildsRouteGoalX, npc._wildsRouteGoalY = nil, nil
+  npc._wildsRouteVisited = nil
   if facing then npc.facing = facing end
+end
+
+local function routeRevisitBlocked(npc, cx, cy, gx, gy, nx, ny)
+  if npc._wildsRouteGoalX ~= gx or npc._wildsRouteGoalY ~= gy then
+    return false
+  end
+  local visited = npc._wildsRouteVisited
+  if not (visited and visited[tostring(nx) .. "," .. tostring(ny)]) then
+    return false
+  end
+  -- A single direct correction remains useful when a reservation changes
+  -- just after a follower sidesteps. Longer loops (A-B-C-...-A) are never a
+  -- route to a stable goal: they mean the visible slot is still logically
+  -- reserved, so wait for the ownership change instead of orbiting it.
+  local immediateReverse = npc._wildsLastStepToX == cx
+    and npc._wildsLastStepToY == cy
+    and npc._wildsLastStepFromX == nx
+    and npc._wildsLastStepFromY == ny
+    and npc._wildsLastStepGoalX == gx
+    and npc._wildsLastStepGoalY == gy
+  return not (immediateReverse and (npc._wildsReverseStreak or 0) < 1)
 end
 
 --- Find the first walk or ledge-hop step on a bounded shortest path to goal.
@@ -1287,6 +1310,9 @@ function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
       and npc._wildsLastStepToX == sx and npc._wildsLastStepToY == sy
       and npc._wildsLastStepGoalX == gx and npc._wildsLastStepGoalY == gy
       and npc._wildsLastStepFromX == nx and npc._wildsLastStepFromY == ny
+  end
+  local function revisitsStableRoute(nx, ny)
+    return routeRevisitBlocked(npc, sx, sy, gx, gy, nx, ny)
   end
   local deltas = {
     up = { 0, -1 }, down = { 0, 1 }, left = { -1, 0 }, right = { 1, 0 },
@@ -1331,7 +1357,9 @@ function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
       local nx, ny = action.x, action.y
       local key = tostring(nx) .. "," .. tostring(ny)
       if not seen[key]
-         and (node.first ~= nil or not reversesStableGoal(nx, ny))
+         and (node.first ~= nil
+              or (not reversesStableGoal(nx, ny)
+                  and not revisitsStableRoute(nx, ny)))
          and (not cellFree or cellFree(nx, ny, npc))
          and self:isFollowerCellAllowed(game, ow, npc, nx, ny, {
            surface = surface, role = role,
@@ -1369,8 +1397,12 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
       and npc._wildsLastStepGoalX == gx and npc._wildsLastStepGoalY == gy
       and npc._wildsLastStepFromX == sx and npc._wildsLastStepFromY == sy
   end
+  local function revisitsStableRoute(sx, sy)
+    return routeRevisitBlocked(npc, cx, cy, gx, gy, sx, sy)
+  end
   local function allowed(sx, sy)
     return not reversesStableGoal(sx, sy)
+      and not revisitsStableRoute(sx, sy)
       and (not cellFree or cellFree(sx, sy, npc))
       and self:isFollowerCellAllowed(game, ow, npc, sx, sy, {
       surface = surface, role = role,
@@ -1411,6 +1443,7 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
         local delta = Collision.DELTA[dir]
         local hx, hy = cx + delta[1] * 2, cy + delta[2] * 2
         if not reversesStableGoal(hx, hy)
+           and not revisitsStableRoute(hx, hy)
            and (not cellFree or cellFree(hx, hy, npc))
            and self:isFollowerCellAllowed(game, ow, npc, hx, hy, {
           surface = surface, role = role,
@@ -1535,6 +1568,11 @@ function ControlEngine.advanceTrailerStep(npc, _map, _entities, diag)
     npc._wildsLastStepToX, npc._wildsLastStepToY = toX, toY
     npc._wildsLastStepGoalX = npc._wildsAssignedGoalX
     npc._wildsLastStepGoalY = npc._wildsAssignedGoalY
+    if npc._wildsRouteGoalX == npc._wildsAssignedGoalX
+       and npc._wildsRouteGoalY == npc._wildsAssignedGoalY then
+      npc._wildsRouteVisited = npc._wildsRouteVisited or {}
+      npc._wildsRouteVisited[tostring(toX) .. "," .. tostring(toY)] = true
+    end
     npc.cellX, npc.cellY = toX, toY
     npc.px, npc.py = toX * 16, toY * 16
     npc.targetX, npc.targetY = nil, nil
@@ -2197,11 +2235,16 @@ function ControlEngine:syncTrailers(game, ow, opts)
   local trailerIndex = {}
   for i, npc in ipairs(trailers) do trailerIndex[npc] = i end
   local movementOrder = trailers
+  local physicalSlotIndex = {}
   if physicalSlots and ow._wildsFollowerPhysicalOrder then
     movementOrder = ow._wildsFollowerPhysicalOrder
+    for slot, npc in ipairs(movementOrder) do
+      physicalSlotIndex[npc] = slot
+    end
   end
   for _, npc in ipairs(movementOrder) do
     local i = trailerIndex[npc]
+    local goalIndex = physicalSlotIndex[npc] or i
     if npc.moving then
       -- Trailer update owns px/py mid-step; do not overwrite.
     else
@@ -2212,12 +2255,10 @@ function ControlEngine:syncTrailers(game, ow, opts)
       if not self:isFollowerCellAllowed(game, ow, npc, gx, gy, {
         surface = surface, role = role,
       }) then
-        -- Goal invalid for this surface: park on the anchor's cell instead of
-        -- re-picking behind its facing (a door-facing points into the
-        -- building; the behind cells may be an enclosed pocket the pack can
-        -- never path out of).  It walks out as the trail re-opens.
-        gx, gy = anchor.cellX or 0, anchor.cellY or 0
-        goals[i] = { x = gx, y = gy }
+        -- Goal invalid for this surface: re-pick a valid cell behind the player.
+        gx, gy = self:_walkableBehind(ow, anchor.cellX or 0, anchor.cellY or 0,
+                                      facing, goalIndex, npc, game, role)
+        goals[goalIndex] = { x = gx, y = gy }
       end
       if npc.cellX ~= gx or npc.cellY ~= gy then
         local originX, originY = npc.cellX, npc.cellY
@@ -2233,10 +2274,12 @@ function ControlEngine:syncTrailers(game, ow, opts)
           end
           -- Keep the trail cell aligned with the trailer's actual aim
           -- (including ledge-hop extension) for the catch-up chain pass.
-          goals[i] = { x = npc._wildsGoalX, y = npc._wildsGoalY }
+          goals[goalIndex] = { x = npc._wildsGoalX, y = npc._wildsGoalY }
         end
       else
         npc._wildsGoalX, npc._wildsGoalY = nil, nil
+        npc._wildsRouteGoalX, npc._wildsRouteGoalY = nil, nil
+        npc._wildsRouteVisited = nil
       end
     end
   end
@@ -2252,6 +2295,12 @@ function ControlEngine:_assignTrailerStep(game, ow, npc, gx, gy, surface, role,
                                            stepClock, facing, cellFree)
   local Collision = tryRequire("src.world.Collision")
   local far = math.abs((npc.cellX or 0) - gx) + math.abs((npc.cellY or 0) - gy)
+  if npc._wildsRouteGoalX ~= gx or npc._wildsRouteGoalY ~= gy then
+    npc._wildsRouteGoalX, npc._wildsRouteGoalY = gx, gy
+    npc._wildsRouteVisited = {
+      [tostring(npc.cellX or 0) .. "," .. tostring(npc.cellY or 0)] = true,
+    }
+  end
   local step = self:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
                                      cellFree)
   if not step then

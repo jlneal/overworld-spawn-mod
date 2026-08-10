@@ -332,6 +332,10 @@ do
   local moving = 0
   for _, follower in ipairs(followers) do if follower.moving then moving = moving + 1 end end
   eq(moving, 6, "DISALLOW releases the physical train on one cadence")
+  for i = 1, 6 do
+    eq(goals[i].x, 10 - i,
+      "physical routing preserves trail slot " .. i)
+  end
   ow.player.cellX, ow.player.cellY = 10, 5
   ow.player.moving, ow.player.targetX, ow.player.targetY = false, nil, nil
   for _ = 1, 120 do
