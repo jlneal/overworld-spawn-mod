@@ -387,6 +387,30 @@ do
   eq(reverseTrailers[1].targetY, 6,
      "TC-5 reverse follower hop targets original takeoff cell")
 
+  -- A reciprocal ledge is not, by itself, a route. If the follower is in a
+  -- disconnected pocket and the only available move is to hop back across
+  -- the same ledge, it must wait rather than oscillate forever A→B→A.
+  local trapMap = makeMap("ROUTE_LEDGE_TRAP", "OVERWORLD")
+  trapMap.cellTile = reverseMap.cellTile
+  trapMap.isWalkableCell = function(_, x, y)
+    return x == 4 and (y == 6 or y == 8 or y == 10)
+  end
+  local trapped = makeTrailer(1, party[1], 4, 8)
+  trapped.facing = "down"
+  local trapOw = {
+    map = trapMap,
+    player = { cellX = 4, cellY = 11, facing = "down" },
+    npcs = { trapped }, entities = { trapped },
+    pokepcTrailers = { trapped },
+    pokepcTrailCells = { { x = 4, y = 10 } },
+    pokepcTrailHead = { x = 4, y = 11 },
+    _wildsFollowerTrailSurface = "land",
+  }
+  local trappedStep = reverseEngine:_pickTrailerStep(
+    reverseGame, trapOw, trapped, 4, 10, "land", "party_trailer")
+  check(trappedStep == nil,
+        "TC-5 disconnected reverse hop cannot create a ledge oscillation")
+
   -- The ledge's middle cell is deliberately not walkable. A follower must
   -- classify the two-cell hop before ordinary one-cell validation or it will
   -- wait forever at the takeoff edge.

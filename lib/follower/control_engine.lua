@@ -1267,10 +1267,12 @@ local function placeTrailerAt(npc, x, y, facing)
   if facing then npc.facing = facing end
 end
 
---- Find the first ordinary walk step on a bounded shortest path to the goal.
+--- Find the first walk or ledge-hop step on a bounded shortest path to goal.
 -- The greedy picker below is excellent for compact trains, but a follower
 -- separated by ledges may need to move sideways or briefly away from its goal
--- to route around trees. Ledge commands remain owned by _pickTrailerStep.
+-- to route around trees. Treating a hop as a graph edge is important: merely
+-- choosing the only available hop can bounce a follower forever between the
+-- two sides of a ledge when the landing is an enclosed pocket.
 function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
                                           cellFree)
   local sx, sy = npc.cellX or 0, npc.cellY or 0
@@ -1278,6 +1280,7 @@ function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
   local deltas = {
     up = { 0, -1 }, down = { 0, 1 }, left = { -1, 0 }, right = { 1, 0 },
   }
+  local Collision = tryRequire("src.world.Collision")
   local queue = { { x = sx, y = sy, first = nil } }
   local seen = { [tostring(sx) .. "," .. tostring(sy)] = true }
   local head, visited = 1, 0
@@ -1285,34 +1288,50 @@ function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
   while head <= #queue and visited < 128 do
     local node = queue[head]
     head, visited = head + 1, visited + 1
-    local dirs = { "up", "down", "left", "right" }
-    table.sort(dirs, function(a, b)
-      local da, db = deltas[a], deltas[b]
-      local ad = math.abs(gx - (node.x + da[1]))
-        + math.abs(gy - (node.y + da[2]))
-      local bd = math.abs(gx - (node.x + db[1]))
-        + math.abs(gy - (node.y + db[2]))
-      if ad ~= bd then return ad < bd end
-      if (a == npc.facing) ~= (b == npc.facing) then return a == npc.facing end
-      return a < b
-    end)
-    for _, dir in ipairs(dirs) do
+    local actions = {}
+    for _, dir in ipairs({ "up", "down", "left", "right" }) do
       local delta = deltas[dir]
-      local nx, ny = node.x + delta[1], node.y + delta[2]
+      actions[#actions + 1] = {
+        dir = dir, x = node.x + delta[1], y = node.y + delta[2],
+        hop = false,
+      }
+      if surface ~= "water" and Collision and Collision.DELTA
+         and Collision.DELTA[dir]
+         and self:ledgeStep(game, ow, node.x, node.y, dir) then
+        actions[#actions + 1] = {
+          dir = dir,
+          x = node.x + delta[1] * 2,
+          y = node.y + delta[2] * 2,
+          hop = true,
+        }
+      end
+    end
+    table.sort(actions, function(a, b)
+      local ad = math.abs(gx - a.x) + math.abs(gy - a.y)
+      local bd = math.abs(gx - b.x) + math.abs(gy - b.y)
+      if ad ~= bd then return ad < bd end
+      if (a.dir == npc.facing) ~= (b.dir == npc.facing) then
+        return a.dir == npc.facing
+      end
+      if a.hop ~= b.hop then return a.hop end
+      return a.dir < b.dir
+    end)
+    for _, action in ipairs(actions) do
+      local nx, ny = action.x, action.y
       local key = tostring(nx) .. "," .. tostring(ny)
       if not seen[key]
          and (not cellFree or cellFree(nx, ny, npc))
          and self:isFollowerCellAllowed(game, ow, npc, nx, ny, {
            surface = surface, role = role,
          }) then
-        local first = node.first or dir
+        local first = node.first or {
+          dir = action.dir, x = nx, y = ny, hop = action.hop,
+        }
         if nx == gx and ny == gy then
-          local firstDelta = deltas[first]
           return {
-            dir = first,
-            x = sx + firstDelta[1], y = sy + firstDelta[2],
-            dist = math.abs(gx - (sx + firstDelta[1]))
-              + math.abs(gy - (sy + firstDelta[2])),
+            dir = first.dir,
+            x = first.x, y = first.y, hop = first.hop or nil,
+            dist = math.abs(gx - first.x) + math.abs(gy - first.y),
           }
         end
         seen[key] = true
@@ -1425,16 +1444,19 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
   end
   local routeReservationClear = not cellFree
     or cellFree(primaryX, primaryY, npc)
-  if pool ~= hops
-     and (not ow._wildsFollowerSeamActive or routeReservationClear) then
+  if not ow._wildsFollowerSeamActive or routeReservationClear then
     local routed = self:_routeTrailerStep(
       game, ow, npc, gx, gy, surface, role, cellFree)
     if routed then return routed end
   end
+  -- The route search could not prove that any ledge landing reaches the goal.
+  -- Do not fall back to an isolated hop: on a bidirectional/reverse-jump
+  -- ledge, that creates an endless A→B→A oscillation. Ordinary walk steps
+  -- remain a safe bounded-search fallback for distant goals.
+  pool = walkable
   if #pool == 0 then
-    pool = (pool == hops) and walkable or hops
+    return nil
   end
-  if #pool == 0 then return nil end
 
   table.sort(pool, function(a, b)
     if a.dist ~= b.dist then return a.dist < b.dist end
