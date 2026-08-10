@@ -84,6 +84,12 @@ function AmbientPokemon.new(mod, opts)
   self._talkOrig = nil
   self._installed = false
   self._nextIndex = AmbientPokemon.INDEX_BASE
+  self._sharedActive = false
+  self._sharedAuthority = nil
+  self._sharedRevision = {}
+  self._sharedSignature = {}
+  self._sharedCache = {}
+  self._sharedGhosts = {}
   return self
 end
 
@@ -364,7 +370,7 @@ function AmbientPokemon:_bindSprite(npc, species, game)
   return false
 end
 
-function AmbientPokemon:_makeNpc(game, ow, species, x, y, behavior)
+function AmbientPokemon:_makeNpc(game, ow, species, x, y, behavior, stableId)
   local NPC = tryRequire("src.world.NPC")
   if not (NPC and NPC.new and game and game.data) then return nil end
 
@@ -387,6 +393,7 @@ function AmbientPokemon:_makeNpc(game, ow, species, x, y, behavior)
     y = y,
   })
   self:_markAmbient(npc, species, behavior)
+  npc.wildsAmbientId = stableId or ("ambient_" .. tostring(self._nextIndex))
   self:_bindSprite(npc, species, game)
 
   -- Safer wander: longer pauses, avoid special tiles (NPC.update already
@@ -515,6 +522,241 @@ function AmbientPokemon:spawnForMap(game, ow)
   return spawned
 end
 
+local AMBIENT_MAX_ROWS = 16
+local AMBIENT_FACING = { up = true, down = true, left = true, right = true }
+
+function AmbientPokemon.normalizeSharedSnapshot(snapshot)
+  if type(snapshot) ~= "table" or type(snapshot.spawns) ~= "table"
+     or type(snapshot.map) ~= "string" or #snapshot.map < 1
+     or #snapshot.map > 96 then
+    return nil, "invalid snapshot"
+  end
+  local rowCount = 0
+  for key in pairs(snapshot.spawns) do
+    if type(key) ~= "number" or key ~= math.floor(key)
+       or key < 1 or key > AMBIENT_MAX_ROWS then return nil, "invalid rows" end
+    rowCount = rowCount + 1
+  end
+  if rowCount ~= #snapshot.spawns or rowCount > AMBIENT_MAX_ROWS then
+    return nil, "invalid rows"
+  end
+  local revision = tonumber(snapshot.revision or 0)
+  if not revision or revision ~= math.floor(revision) or revision < 0 then
+    return nil, "invalid revision"
+  end
+  local out = { map = snapshot.map, revision = revision,
+    localAuthority = snapshot.localAuthority == true, spawns = {} }
+  local seen = {}
+  for _, raw in ipairs(snapshot.spawns) do
+    local id = type(raw) == "table" and raw.id or nil
+    local species = type(raw) == "table" and raw.species or nil
+    local x, y = tonumber(raw and raw.x), tonumber(raw and raw.y)
+    local behavior, facing = raw and raw.behavior, raw and raw.facing
+    if type(id) ~= "string" or #id < 1 or #id > 96 or seen[id]
+       or type(species) ~= "string" or #species < 1 or #species > 32
+       or not x or x ~= math.floor(x) or x < 0 or x > 1023
+       or not y or y ~= math.floor(y) or y < 0 or y > 1023
+       or not AMBIENT_FACING[facing]
+       or (behavior ~= "IDLE" and behavior ~= "WANDER") then
+      return nil, "invalid row"
+    end
+    seen[id] = true
+    out.spawns[#out.spawns + 1] = { id = id, map = snapshot.map,
+      species = species, x = x, y = y, facing = facing,
+      behavior = behavior, surface = "AMBIENT", kind = "ambient" }
+  end
+  table.sort(out.spawns, function(a, b) return a.id < b.id end)
+  return out
+end
+
+local function ambientSignature(snapshot)
+  local out = {}
+  for _, row in ipairs(snapshot.spawns) do
+    out[#out + 1] = table.concat({ row.id, row.species, row.x, row.y,
+      row.facing, row.behavior }, ":")
+  end
+  return table.concat(out, "|")
+end
+
+function AmbientPokemon:sharedSnapshot(requestedMap)
+  local mapId = requestedMap or self.activeMapId
+  if not mapId then return nil end
+  if mapId ~= self.activeMapId then
+    return self._sharedCache[mapId] or self:seedSharedNeighbor(mapId)
+  end
+  local out = { map = mapId, revision = self._sharedRevision[mapId] or 0,
+    spawns = {} }
+  for npc in pairs(self.active) do
+    if npc and npc.ambientSpecies then
+      out.spawns[#out.spawns + 1] = {
+        id = npc.wildsAmbientId or npc.id,
+        map = mapId, species = npc.ambientSpecies,
+        x = npc.moving and npc.targetX or npc.cellX,
+        y = npc.moving and npc.targetY or npc.cellY,
+        facing = npc.facing or "down",
+        behavior = npc.ambientBehavior or "IDLE",
+        surface = "AMBIENT", kind = "ambient",
+      }
+    end
+  end
+  table.sort(out.spawns, function(a, b) return a.id < b.id end)
+  return out
+end
+
+function AmbientPokemon:seedSharedNeighbor(mapId)
+  local world = self.mod.world
+  local game = world and world.game
+  local ow = world and world.overworld and world:overworld()
+  local map
+  for _, nb in ipairs((ow and ow.neighbors) or {}) do
+    if nb.map and nb.map.id == mapId then map = nb.map break end
+  end
+  if not (map and AmbientPokemon.isEligibleMap(game, mapId, map)) then return nil end
+  local fake = { map = map, entities = {}, npcs = {}, player = {
+    cellX = math.floor((map.widthCells or 20) / 2),
+    cellY = math.floor((map.heightCells or 18) / 2),
+  } }
+  local out = { map = mapId, revision = 0, spawns = {} }
+  for _ = 1, AmbientPokemon.targetCount(game, mapId, map) do
+    local x, y = self:findSpawnCell(fake, map)
+    local species = x and AmbientPokemon.pickSpecies(game, mapId, map) or nil
+    if not species then break end
+    self._nextIndex = self._nextIndex + 1
+    local id = "ambient_" .. tostring(self._nextIndex)
+    local behavior = chance(0.65) and "IDLE" or "WANDER"
+    out.spawns[#out.spawns + 1] = { id = id, map = mapId,
+      species = species, x = x, y = y, facing = "down",
+      behavior = behavior, surface = "AMBIENT", kind = "ambient" }
+    fake.entities[#fake.entities + 1] = { cellX = x, cellY = y, passable = false }
+  end
+  self._sharedCache[mapId] = out
+  return out
+end
+
+function AmbientPokemon:sharedNeighborMaps()
+  local out = {}
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  for _, nb in ipairs((ow and ow.neighbors) or {}) do
+    if nb.map and nb.map.id then out[#out + 1] = nb.map.id end
+  end
+  return out
+end
+
+function AmbientPokemon:applySharedSnapshot(snapshot)
+  local normalized, err = AmbientPokemon.normalizeSharedSnapshot(snapshot)
+  if not normalized then return false, err end
+  local mapId, revision = normalized.map, normalized.revision
+  local previous = self._sharedRevision[mapId] or -1
+  if revision < previous then return true, "stale" end
+  local signature = ambientSignature(normalized)
+  if revision == previous and self._sharedSignature[mapId]
+     and self._sharedSignature[mapId] ~= signature then
+    return false, "conflicting revision"
+  end
+  self._sharedSignature[mapId] = signature
+  self._sharedRevision[mapId], self._sharedCache[mapId] = revision, normalized
+  if mapId ~= self.activeMapId then return true, "cached" end
+  self._sharedActive = true
+  self._sharedAuthority = normalized.localAuthority == true
+  local world = self.mod.world
+  local game = world and world.game
+  local ow = world and world.overworld and world:overworld()
+  if not ow then return false, "no overworld" end
+
+  local byId, wanted = {}, {}
+  for npc in pairs(self.active) do byId[npc.wildsAmbientId or npc.id] = npc end
+  for _, row in ipairs(normalized.spawns) do wanted[row.id] = row end
+  for id, npc in pairs(byId) do
+    if not wanted[id] then self:removeNpc(ow, npc); byId[id] = nil end
+  end
+  for _, row in ipairs(normalized.spawns) do
+    local npc = byId[row.id]
+    if not npc then
+      npc = self:_makeNpc(game, ow, row.species, row.x, row.y,
+        row.behavior, row.id)
+      if npc then
+        table.insert(ow.npcs, npc); table.insert(ow.entities, npc)
+        self.active[npc] = true
+      end
+    end
+    if npc then
+      npc.cellX, npc.cellY, npc.facing = row.x, row.y, row.facing
+      npc.px, npc.py = row.x * 16, row.y * 16
+      npc.targetX, npc.targetY, npc.moving = nil, nil, false
+      npc.frozen = not self._sharedAuthority
+    end
+  end
+  self.activeMapId = mapId
+  return true
+end
+
+function AmbientPokemon:syncSharedGhosts()
+  if not self._sharedActive then return end
+  local world = self.mod.world
+  local game = world and world.game
+  local ow = world and world.overworld and world:overworld()
+  if not (ow and ow.neighbors and ow.ghosts) then return end
+  for i = #ow.ghosts, 1, -1 do
+    if ow.ghosts[i].wildsAmbientSharedGhost then table.remove(ow.ghosts, i) end
+  end
+  local live = {}
+  for _, nb in ipairs(ow.neighbors) do
+    local snapshot = self._sharedCache[nb.map.id]
+    for _, row in ipairs((snapshot and snapshot.spawns) or {}) do
+      local key = nb.map.id .. ":" .. row.id
+      live[key] = true
+      local npc = self._sharedGhosts[key]
+      if not npc then
+        local fake = { map = nb.map, player = nil, entities = {}, npcs = {} }
+        npc = self:_makeNpc(game, fake, row.species, row.x, row.y,
+          row.behavior, row.id)
+        if npc then self._sharedGhosts[key] = npc end
+      end
+      if npc then
+        npc.cellX, npc.cellY, npc.px, npc.py = row.x, row.y, row.x * 16, row.y * 16
+        npc.facing, npc.frozen = row.facing, true
+        ow.ghosts[#ow.ghosts + 1] = { npc = npc, map = nb.map,
+          ox = nb.ox, oy = nb.oy, wildsAmbientSharedGhost = true }
+      end
+    end
+  end
+  for key in pairs(self._sharedGhosts) do
+    if not live[key] then self._sharedGhosts[key] = nil end
+  end
+end
+
+function AmbientPokemon:resetSharedMap(mapId)
+  if type(mapId) ~= "string" or #mapId < 1 or #mapId > 96 then
+    return false, "invalid map"
+  end
+  self._sharedCache[mapId], self._sharedRevision[mapId] = nil, nil
+  self._sharedSignature[mapId] = nil
+  if mapId == self.activeMapId then
+    local world = self.mod.world
+    local game = world and world.game
+    local ow = world and world.overworld and world:overworld()
+    self:clearAll(ow); self.activeMapId = nil
+    self:spawnForMap(game, ow)
+  end
+  return true
+end
+
+function AmbientPokemon:clearShared()
+  self._sharedActive, self._sharedAuthority = false, nil
+  self._sharedCache, self._sharedRevision = {}, {}
+  self._sharedSignature, self._sharedGhosts = {}, {}
+  for npc in pairs(self.active) do npc.frozen = false end
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  if ow and ow.ghosts then
+    for i = #ow.ghosts, 1, -1 do
+      if ow.ghosts[i].wildsAmbientSharedGhost then table.remove(ow.ghosts, i) end
+    end
+  end
+  return true
+end
+
 function AmbientPokemon:onMapEntered(ev)
   local world = self.mod.world
   local game = world and world.game
@@ -525,11 +767,16 @@ function AmbientPokemon:onMapEntered(ev)
     self:clearAll(ow)
   end
   self:spawnForMap(game, ow)
+  local cached = mapId and self._sharedCache[mapId]
+  if cached then self:applySharedSnapshot(cached) end
 end
 
 function AmbientPokemon:onMapExited(ev)
   local world = self.mod.world
   local ow = world and world.overworld and world:overworld()
+  if self._sharedActive and self.activeMapId then
+    self._sharedCache[self.activeMapId] = self:sharedSnapshot(self.activeMapId)
+  end
   self:clearAll(ow)
   self.activeMapId = nil
 end

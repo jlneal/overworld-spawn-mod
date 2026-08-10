@@ -88,6 +88,11 @@ Outdoor wild populations persist while traversing soft connection seams. Wilds
 visible in a neighboring map are prewarmed through the engine's resident-map
 surface and become the same battleable entities when that map becomes current;
 doors, caves, teleports, and other hard transitions refresh the local field.
+
+Session mods can optionally drive those populations through the public shared
+field provider exports. The API carries normalized records and callbacks only;
+Wilds contains no network transport or dependency on a specific multiplayer
+mod, and disconnecting a provider restores ordinary solo simulation.
 | Grass View | Above / Immersed | Immersed | Draw wilds above tall grass or immersed in it. |
 | Idle Mons | On / Off | On | Allow idle look behaviour. |
 | Roam Mons | On / Off | On | Allow wander behaviour. |

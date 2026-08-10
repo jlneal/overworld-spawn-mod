@@ -37,6 +37,33 @@ function BehaviorTick.new(mod, logic)
   return self
 end
 
+function BehaviorTick.selectSharedTarget(entity, targets, map, entities, range, water)
+  local bestSight, bestSightDist, nearest, nearestDist
+  for _, row in ipairs(targets or {}) do
+    if not water or row.player.surfing == true then
+      local distance = math.abs(entity.cellX - row.player.cellX)
+                     + math.abs(entity.cellY - row.player.cellY)
+      if not nearestDist or distance < nearestDist
+         or (distance == nearestDist and row.id < nearest.id) then
+        nearest, nearestDist = row, distance
+      end
+      local opts = water and { waterOnly = true } or {}
+      if Behavior.playerInSight(entity, row.player, map, entities, range, opts)
+         and (not bestSightDist or distance < bestSightDist
+           or (distance == bestSightDist and row.id < bestSight.id)) then
+        bestSight, bestSightDist = row, distance
+      end
+    end
+  end
+  return bestSight or nearest, bestSight ~= nil
+end
+
+function BehaviorTick.contactBelongsHere(logic, entity)
+  local bx = entity and entity.behaviorState
+  return not (logic and logic._sharedFieldActive and logic._sharedFieldAuthority
+    and bx and bx.aggroTargetId and bx.aggroTargetLocal ~= true)
+end
+
 function BehaviorTick:register()
   if self._registered then return end
   local mod = self.mod
@@ -139,6 +166,23 @@ function BehaviorTick:step(ctx)
 
   local occupancy = logic.rebuildOccupancy and logic:rebuildOccupancy(ow) or logic.occupancy
 
+  if logic._sharedFieldActive and not logic._sharedFieldAuthority then
+    for id, entity in pairs(logic.entities or {}) do
+      local record = logic.spawns[id]
+      if record and record.state == Config.STATE.AVAILABLE and entity then
+        pcall(function() self.voxel:updateEntity(entity) end)
+        if Movement.isBusy(entity) then
+          local done = Movement.update(entity, dt)
+          if done and occupancy then occupancy:commitMove(entity) end
+        end
+        if logic.render and logic.render.syncEntityAnimation then
+          pcall(logic.render.syncEntityAnimation, logic.render, entity, dt)
+        end
+      end
+    end
+    return
+  end
+
   -- Optional Followers EX water sprite swap (once per state change).
   if logic.followersWater and logic.resolveWaterSprite then
     local game = world and world.game
@@ -162,6 +206,55 @@ function BehaviorTick:step(ctx)
                 or Config.DEFAULTS.aggressive_reaction_delay
   local chaseStep = Config.get(self.mod, "aggressive_step_seconds")
                     or Config.DEFAULTS.aggressive_step_seconds
+
+  local sharedTargets = logic.sharedAggroTargets
+    and logic:sharedAggroTargets(ow.map.id) or {}
+  local sharedById = {}
+  local behaviorEntities = ow.entities
+  if #sharedTargets > 0 then
+    behaviorEntities = {}
+    for _, entity in ipairs(ow.entities or {}) do
+      behaviorEntities[#behaviorEntities + 1] = entity
+    end
+    for _, row in ipairs(sharedTargets) do
+      sharedById[row.id] = row
+      behaviorEntities[#behaviorEntities + 1] = {
+        cellX = row.player.cellX, cellY = row.player.cellY,
+        passable = false, sharedWildProviderBlocker = true,
+      }
+    end
+  end
+
+  local function aggroPlayer(entity)
+    if #sharedTargets == 0 or not Behavior.isAggressive(entity.behavior) then
+      return ow.player
+    end
+    local bx = entity.behaviorState
+    if not bx then return ow.player end
+    local held = bx.aggroTargetId and sharedById[bx.aggroTargetId] or nil
+    if bx.aggroTargetId and not held then Behavior.clearAggro(entity); bx = entity.behaviorState end
+    if held then
+      bx.aggroTargetLocal = held.localPlayer == true
+      return held.player
+    end
+    local water = entity.surface == Surface.WATER
+      or entity.behavior == Behavior.WATER_AGGRESSIVE
+    local range = water
+      and (Config.get(self.mod, "water_aggressive_sight_range")
+        or Config.DEFAULTS.water_aggressive_sight_range) or sight
+    local candidate = BehaviorTick.selectSharedTarget(
+      entity, sharedTargets, ow.map, behaviorEntities, range, water)
+    entity.sharedAggroCandidateId = candidate and candidate.id or nil
+    entity.sharedAggroCandidateLocal = candidate and candidate.localPlayer or nil
+    if bx.chasing or bx.state == Behavior.STATE.ALERT
+       or bx.state == Behavior.STATE.PLAYER_DETECTED
+       or bx.state == Behavior.STATE.CHASE_START
+       or bx.state == Behavior.STATE.CHASING then
+      bx.aggroTargetId = candidate and candidate.id or nil
+      bx.aggroTargetLocal = candidate and candidate.localPlayer or nil
+    end
+    return candidate and candidate.player or nil
+  end
 
   local game = world and world.game
   local safariActive = SafariCompat.isActive(game, ow, ow.map and ow.map.id)
@@ -207,8 +300,8 @@ function BehaviorTick:step(ctx)
     end
     return {
       map = ow.map,
-      entities = ow.entities,
-      player = ow.player,
+      entities = behaviorEntities,
+      player = aggroPlayer(entity),
       dt = extraDt,
       sightRange = sight,
       reactionDelay = react,
@@ -232,6 +325,18 @@ function BehaviorTick:step(ctx)
       safariActive = safariActive,
       safariSightRange = SafariCompat.SIGHT_RANGE,
     }
+  end
+
+  local function bindAggroCandidate(entity)
+    local bx = entity and entity.behaviorState
+    if bx and not bx.aggroTargetId and entity.sharedAggroCandidateId then
+      bx.aggroTargetId = entity.sharedAggroCandidateId
+      bx.aggroTargetLocal = entity.sharedAggroCandidateLocal == true
+    end
+  end
+
+  local function contactBelongsHere(entity)
+    return BehaviorTick.contactBelongsHere(logic, entity)
   end
 
   for id, entity in pairs(logic.entities or {}) do
@@ -302,7 +407,8 @@ function BehaviorTick:step(ctx)
         if bx and (bx.chasing or bx.state == Behavior.STATE.CHASING) then
           local event = Behavior.tick(entity, behaviorCtx(0, entity))
           if event == "contact" or event == "battle_pending" then
-            if SpawnFx.canBattle(entity) and not entity.caveScenery then
+            if contactBelongsHere(entity) and SpawnFx.canBattle(entity)
+               and not entity.caveScenery then
               logic:_startBattle(record)
             end
           end
@@ -314,12 +420,14 @@ function BehaviorTick:step(ctx)
            and Behavior.isSafariFlee(bx.behavior) then
           local event = Behavior.tick(entity, behaviorCtx(0, entity))
           if event == "alert" then
+            bindAggroCandidate(entity)
             logic:_onAggressiveAlert(entity, record)
           end
         end
       else
         local event = Behavior.tick(entity, behaviorCtx(alreadyMoved and 0 or dt, entity))
         if event == "alert" then
+          bindAggroCandidate(entity)
           logic:_onAggressiveAlert(entity, record)
         elseif event == "entered_water" then
           record.behavior = entity.behavior
@@ -346,7 +454,8 @@ function BehaviorTick:step(ctx)
           DebugLog.info(self.mod, "land→water chase id=%s species=%s",
                         tostring(id), tostring(record.species))
         elseif event == "contact" or event == "battle_pending" then
-          if SpawnFx.canBattle(entity) and not entity.caveScenery then
+          if contactBelongsHere(entity) and SpawnFx.canBattle(entity)
+             and not entity.caveScenery then
             logic:_startBattle(record)
           end
         elseif event == "flee_start" or event == "flee_done" then

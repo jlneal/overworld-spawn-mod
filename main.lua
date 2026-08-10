@@ -176,6 +176,7 @@ return function(mod)
     -- to the first game step so all external mods have loaded.
     pcall(function() follower:processPendingExternalModCleanup() end)
     pcall(function() logic:syncResidentFieldGhosts() end)
+    pcall(function() ambient:syncSharedGhosts() end)
   end)
 
   mod.events:on("battle.ended", function()
@@ -400,6 +401,48 @@ return function(mod)
   mod.exports.installHooks = installHooks
   mod.exports.canSuppressVanilla = function() return logic:canSuppressVanilla() end
   mod.exports.spawnSystemState = function() return logic.state:snapshot() end
+  mod.exports.setSharedFieldProvider = function(provider)
+    return logic:setSharedFieldProvider(provider)
+  end
+  mod.exports.sharedFieldSnapshot = function(mapId)
+    return logic:sharedFieldSnapshot(mapId)
+  end
+  mod.exports.sharedNeighborMaps = function()
+    return logic:residentNeighborMaps()
+  end
+  mod.exports.applySharedFieldSnapshot = function(snapshot)
+    return logic:applySharedFieldSnapshot(snapshot)
+  end
+  mod.exports.removeSharedFieldSpawn = function(id)
+    return logic:removeSharedFieldSpawn(id)
+  end
+  mod.exports.grantSharedFieldContact = function(mapId, id)
+    return logic:grantSharedFieldContact(mapId, id)
+  end
+  mod.exports.denySharedFieldContact = function(mapId, id)
+    return logic:denySharedFieldContact(mapId, id)
+  end
+  mod.exports.resetSharedField = function(mapId)
+    return logic:resetSharedField(mapId)
+  end
+  mod.exports.clearSharedField = function()
+    return logic:clearSharedFieldProvider()
+  end
+  mod.exports.sharedAmbientFieldSnapshot = function(mapId)
+    return ambient:sharedSnapshot(mapId)
+  end
+  mod.exports.sharedAmbientNeighborMaps = function()
+    return ambient:sharedNeighborMaps()
+  end
+  mod.exports.applySharedAmbientFieldSnapshot = function(snapshot)
+    return ambient:applySharedSnapshot(snapshot)
+  end
+  mod.exports.resetSharedAmbientField = function(mapId)
+    return ambient:resetSharedMap(mapId)
+  end
+  mod.exports.clearSharedAmbientField = function()
+    return ambient:clearShared()
+  end
   mod.exports.hudSnapshot = function() return Diagnostics.hudSnapshot(logic) end
   mod.exports.hudLines = function() return Diagnostics.hudLines(logic) end
   mod.exports.testSpawn = function(species, opts) return logic:testSpawn(species, opts) end

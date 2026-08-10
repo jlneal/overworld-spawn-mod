@@ -2,6 +2,23 @@
 
 ## 1.12.2
 
+### Generic shared-field provider surface
+
+- Companion session mods may register a transport-neutral field provider and
+  exchange bounded, normalized ground-population snapshots without Wilds
+  discovering a particular multiplayer mod by name.
+- Stable IDs reconcile in place; stale, conflicting, duplicate, malformed, and
+  oversized snapshots are rejected before they touch world state.
+- Provider authority owns spawning and aggressive target selection. Replicas
+  render canonical movement/aggro only, while exact contact claims wait for an
+  explicit grant or denial.
+- Peaceful Town Pokémon expose the parallel bounded `AMBIENT` surface, including
+  stable identity, authority-owned wandering, resident-neighbor prewarming, and
+  clean unfreeze/ghost cleanup when the session ends.
+- Clearing the provider releases its callbacks and resumes the resident solo
+  lifecycle without rebuilding unchanged entities.
+- Added focused provider and authoritative-aggro proof suites.
+
 ### Stable outdoor populations across connection seams
 
 - Outdoor wild populations are now map-owned rather than camera-owned: walking

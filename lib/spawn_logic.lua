@@ -76,6 +76,14 @@ function SpawnLogic.new(mod, render)
   self._residentFieldDeferred = {}
   self._residentGhostEntities = {}
   self._residentExit = nil
+  self._sharedFieldProvider = nil
+  self._sharedFieldActive = false
+  self._sharedFieldAuthority = nil
+  self._sharedFieldRevisions = {}
+  self._sharedFieldSignatures = {}
+  self._sharedFieldSnapshots = {}
+  self._sharedLocalPlayerId = nil
+  self.pendingSharedClaim = nil
   self.grassCache = nil
   self.eligibleCache = nil
   self.regions = {}
@@ -2600,6 +2608,11 @@ function SpawnLogic:onMapEntered(ev)
     local applied, applyErr = self:applyResidentFieldSnapshot(resident)
     if not applied then self:_warn("resident field restore: %s", tostring(applyErr)) end
   end
+  local shared = self._sharedFieldSnapshots[mapId]
+  if shared then
+    local applied, applyErr = self:applySharedFieldSnapshot(shared)
+    if not applied then self:_warn("shared field restore: %s", tostring(applyErr)) end
+  end
   if not resident then self:_checkpointResidentMap(mapId) end
   self:_seedResidentNeighbors()
   self._residentExit = nil
@@ -2785,11 +2798,34 @@ function SpawnLogic:_spawnAt(x, y)
   return nil
 end
 
-function SpawnLogic:_startBattle(record)
+function SpawnLogic:_startBattle(record, providerGranted)
   if not record or record.state ~= Config.STATE.AVAILABLE then
     return false
   end
   if self.pendingBattle then return false end
+
+  if self._sharedFieldActive and not providerGranted then
+    if record.sharedAggroPhase == "CONTACT" and record.sharedAggroTarget
+       and record.sharedAggroTarget ~= self._sharedLocalPlayerId then
+      return false
+    end
+    if self.pendingSharedClaim then return false end
+    local provider = self._sharedFieldProvider
+    if not (provider and type(provider.claim) == "function") then return false end
+    local ok, claimed = pcall(provider.claim, provider, record.mapId, record.id)
+    if not (ok and claimed == true) then return false end
+    self.pendingSharedClaim = {
+      map = record.mapId, id = record.id, record = record,
+    }
+    local entity = self.entities[record.id]
+    if entity and entity.behaviorState then
+      Movement.stop(entity, "SHARED_CLAIM")
+      entity.behaviorState.battlePending = true
+      entity.behaviorState.battlePendingAt = os.clock()
+      entity.behaviorState.state = Behavior.STATE.BATTLE_PENDING
+    end
+    return true
+  end
 
   local world = self.mod.world
   if not world or not world.overworld then return false end
@@ -3107,11 +3143,21 @@ function SpawnLogic:_applyResidentFieldRow(row, game)
     if moved then
       if self.occupancy then self.occupancy:releaseEntity(entity) end
       record.x, record.y, record.facing = row.x, row.y, row.facing
-      Movement.stop(entity, "RESIDENT_FIELD")
-      entity.cellX, entity.cellY = row.x, row.y
-      entity.px, entity.py = row.x * 16, row.y * 16
-      entity.targetX, entity.targetY = nil, nil
-      entity.facing = row.facing
+      local adjacent = math.abs((entity.cellX or row.x) - row.x)
+                     + math.abs((entity.cellY or row.y) - row.y) == 1
+      local walking = false
+      if self._applyingSharedReplica and adjacent then
+        Movement.stop(entity, "SHARED_FIELD")
+        walking = Movement.beginStep(entity, row.x, row.y,
+          { facing = row.facing, duration = 0.42 }) == true
+      end
+      if not walking then
+        Movement.stop(entity, "RESIDENT_FIELD")
+        entity.cellX, entity.cellY = row.x, row.y
+        entity.px, entity.py = row.x * 16, row.y * 16
+        entity.targetX, entity.targetY = nil, nil
+        entity.facing = row.facing
+      end
     end
     return true
   end
@@ -3210,6 +3256,290 @@ function SpawnLogic:resetResidentField()
   if ow and ow.ghosts then
     for i = #ow.ghosts, 1, -1 do
       if ow.ghosts[i].wildsResidentFieldGhost then table.remove(ow.ghosts, i) end
+    end
+  end
+  return true
+end
+
+local SHARED_MAX_ROWS = 64
+local SHARED_FACING = { up = true, down = true, left = true, right = true }
+local SHARED_BEHAVIOR = {}
+for _, value in ipairs({ Behavior.IDLE_LOOK, Behavior.GRASS_WANDER,
+  Behavior.AGGRESSIVE, Behavior.HIDDEN_GRASS, Behavior.HIDDEN_CAVE,
+  Behavior.WATER_IDLE, Behavior.WATER_WANDER, Behavior.WATER_AGGRESSIVE,
+  Behavior.SAFARI_IDLE, Behavior.SAFARI_WANDER, Behavior.SAFARI_FLEE }) do
+  if value then SHARED_BEHAVIOR[value] = true end
+end
+
+local function boundedString(value, max)
+  return type(value) == "string" and #value > 0 and #value <= max and value or nil
+end
+
+local function normalizedInt(value, lo, hi)
+  value = tonumber(value)
+  if not value or value ~= math.floor(value) or value < lo or value > hi then return nil end
+  return value
+end
+
+local function sharedSignature(snapshot)
+  local parts = {}
+  for _, row in ipairs(snapshot.spawns or {}) do
+    parts[#parts + 1] = table.concat({ row.id, row.species, row.level,
+      row.x, row.y, row.facing, row.behavior, row.surface, row.kind,
+      row.aggro or "", row.target or "" }, ":")
+  end
+  return table.concat(parts, "|")
+end
+
+function SpawnLogic.normalizeSharedFieldSnapshot(snapshot)
+  if type(snapshot) ~= "table" or type(snapshot.spawns) ~= "table" then
+    return nil, "invalid snapshot"
+  end
+  local rowCount = 0
+  for key in pairs(snapshot.spawns) do
+    if type(key) ~= "number" or key ~= math.floor(key)
+       or key < 1 or key > SHARED_MAX_ROWS then return nil, "invalid rows" end
+    rowCount = rowCount + 1
+  end
+  if rowCount ~= #snapshot.spawns or rowCount > SHARED_MAX_ROWS then
+    return nil, "invalid rows"
+  end
+  local mapId = boundedString(snapshot.map, 96)
+  local revision = normalizedInt(snapshot.revision or 0, 0, 2147483647)
+  if not (mapId and revision) then return nil, "invalid header" end
+  local out = {
+    map = mapId, revision = revision,
+    localAuthority = snapshot.localAuthority == true,
+    localPlayerId = boundedString(snapshot.localPlayerId, 96),
+    spawns = {},
+  }
+  local seen = {}
+  for _, raw in ipairs(snapshot.spawns) do
+    local id = type(raw) == "table" and boundedString(raw.id, 96) or nil
+    local species = type(raw) == "table" and boundedString(raw.species, 32) or nil
+    local x = type(raw) == "table" and normalizedInt(raw.x, 0, 1023) or nil
+    local y = type(raw) == "table" and normalizedInt(raw.y, 0, 1023) or nil
+    local level = type(raw) == "table" and normalizedInt(raw.level, 1, 100) or nil
+    local facing = type(raw) == "table" and raw.facing or nil
+    local behavior = type(raw) == "table" and boundedString(raw.behavior, 48) or nil
+    local surface = type(raw) == "table" and raw.surface or nil
+    local kind = type(raw) == "table" and raw.kind or nil
+    if not (id and species and x and y and level and SHARED_FACING[facing]
+        and SHARED_BEHAVIOR[behavior]
+        and (surface == Surface.GRASS or surface == Surface.WATER
+          or surface == Surface.CAVE)
+        and (kind == "grass" or kind == "water") and not seen[id]) then
+      return nil, "invalid row"
+    end
+    seen[id] = true
+    local row = { id = id, map = mapId, species = species, level = level,
+      x = x, y = y, facing = facing, behavior = behavior,
+      surface = surface, kind = kind }
+    if raw.aggro == "ALERT" or raw.aggro == "CHASE" or raw.aggro == "CONTACT" then
+      row.aggro = raw.aggro
+      row.target = boundedString(raw.target, 96)
+      if not row.target then return nil, "invalid target" end
+    end
+    out.spawns[#out.spawns + 1] = row
+  end
+  table.sort(out.spawns, function(a, b) return a.id < b.id end)
+  return out
+end
+
+function SpawnLogic:setSharedFieldProvider(provider)
+  if provider == nil then return self:clearSharedFieldProvider() end
+  if type(provider) ~= "table" or type(provider.claim) ~= "function" then
+    return false, "provider.claim required"
+  end
+  self._sharedFieldProvider = provider
+  return true
+end
+
+function SpawnLogic:sharedFieldSnapshot(mapId)
+  local base = self:residentFieldSnapshot(mapId)
+  if not base then return nil end
+  local out = { map = base.map,
+    revision = self._sharedFieldRevisions[base.map] or base.revision or 0,
+    spawns = {} }
+  for _, source in ipairs(base.spawns or {}) do
+    local row = {}
+    for key, value in pairs(source) do row[key] = value end
+    local entity = base.map == self.activeMapId and self.entities[row.id] or nil
+    local bx = entity and entity.behaviorState
+    local target = bx and bx.aggroTargetId
+    if target and Behavior.isAggressive(row.behavior) then
+      local state = bx.state
+      if bx.battlePending or state == Behavior.STATE.BATTLE_PENDING then row.aggro = "CONTACT"
+      elseif bx.chasing or state == Behavior.STATE.CHASING
+          or state == Behavior.STATE.CHASE_START then row.aggro = "CHASE"
+      elseif state == Behavior.STATE.ALERT
+          or state == Behavior.STATE.PLAYER_DETECTED then row.aggro = "ALERT" end
+      if row.aggro then row.target = target end
+    end
+    out.spawns[#out.spawns + 1] = row
+  end
+  return out
+end
+
+function SpawnLogic:sharedAggroTargets(mapId)
+  if not (self._sharedFieldActive and self._sharedFieldAuthority) then return {} end
+  local provider = self._sharedFieldProvider
+  if not (provider and type(provider.targets) == "function") then return {} end
+  local ok, raw = pcall(provider.targets, provider, mapId)
+  if not ok or type(raw) ~= "table" then return {} end
+  local out, seen = {}, {}
+  for _, row in ipairs(raw) do
+    local id = type(row) == "table" and boundedString(row.id, 96) or nil
+    local x = type(row) == "table" and normalizedInt(row.x, 0, 1023) or nil
+    local y = type(row) == "table" and normalizedInt(row.y, 0, 1023) or nil
+    if id and x and y and not seen[id] and row.airborne ~= true then
+      seen[id] = true
+      out[#out + 1] = { id = id, localPlayer = row.localPlayer == true,
+        player = { cellX = x, cellY = y, facing = row.facing,
+          surfing = row.surfing == true,
+          surface = row.surfing == true and Surface.WATER or nil } }
+    end
+  end
+  table.sort(out, function(a, b) return a.id < b.id end)
+  return out
+end
+
+function SpawnLogic:_applySharedAggroPresentation(row)
+  local entity = self.entities[row.id]
+  local bx = entity and entity.behaviorState
+  if not bx then return end
+  local previous = bx.sharedAggroPhase
+  bx.sharedAggroPhase, bx.aggroTargetId = row.aggro, row.target
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  if row.aggro == "ALERT" then
+    Movement.stop(entity, "SHARED_ALERT")
+    bx.playerDetected, bx.sightDisabled = true, true
+    bx.chasing, bx.chaseReady, bx.state = false, false, Behavior.STATE.ALERT
+    entity.alertIcon = true
+    if previous ~= "ALERT" and ow and not ow.emote and not ow.engaging then
+      ow.emote = { npc = entity, frames = 60, onDone = function() end }
+    end
+  elseif row.aggro == "CHASE" then
+    bx.playerDetected, bx.sightDisabled = true, true
+    bx.chasing, bx.chaseReady, bx.state = true, true, Behavior.STATE.CHASING
+    entity.alertIcon = false
+  elseif row.aggro == "CONTACT" then
+    Movement.stop(entity, "SHARED_CONTACT")
+    bx.playerDetected, bx.sightDisabled = true, true
+    bx.chasing, bx.battlePending, bx.state = false, true, Behavior.STATE.BATTLE_PENDING
+    entity.alertIcon = false
+  elseif previous then
+    Behavior.clearAggro(entity)
+    bx.sharedAggroPhase = nil
+  end
+  if row.aggro ~= "ALERT" and ow and ow.emote and ow.emote.npc == entity then ow.emote = nil end
+end
+
+function SpawnLogic:_acceptSharedAggroContact(row)
+  if row.aggro ~= "CONTACT" or row.target ~= self._sharedLocalPlayerId then return false end
+  local record = self.spawns[row.id]
+  local provider = self._sharedFieldProvider
+  if not (record and record.state == Config.STATE.AVAILABLE and provider
+      and type(provider.acceptContact) == "function") then return false end
+  local ok, accepted = pcall(provider.acceptContact, provider,
+    record.mapId, record.id, row.target)
+  return ok and accepted == true and self:_startBattle(record) == true
+end
+
+function SpawnLogic:applySharedFieldSnapshot(snapshot)
+  local normalized, err = SpawnLogic.normalizeSharedFieldSnapshot(snapshot)
+  if not normalized then return false, err end
+  local mapId, revision = normalized.map, normalized.revision
+  local previous = self._sharedFieldRevisions[mapId] or -1
+  if revision < previous then return true, "stale" end
+  local signature = sharedSignature(normalized)
+  if revision == previous and self._sharedFieldSignatures[mapId]
+     and self._sharedFieldSignatures[mapId] ~= signature then
+    return false, "conflicting revision"
+  end
+  self._sharedFieldRevisions[mapId] = revision
+  self._sharedFieldSignatures[mapId] = signature
+  self._sharedFieldSnapshots[mapId] = normalized
+  self._residentFieldCache[mapId] = normalized
+  if mapId ~= self.activeMapId then self:syncResidentFieldGhosts(); return true, "cached" end
+  if self.pendingSharedClaim and self.pendingSharedClaim.map == mapId then
+    local retained = false
+    for _, row in ipairs(normalized.spawns) do
+      if row.id == self.pendingSharedClaim.id then retained = true break end
+    end
+    if not retained then self.pendingSharedClaim = nil end
+  end
+  self._sharedFieldActive = true
+  self._sharedFieldAuthority = normalized.localAuthority == true
+  self._sharedLocalPlayerId = normalized.localPlayerId
+  self._applyingSharedReplica = not self._sharedFieldAuthority
+  local applied, why = self:applyResidentFieldSnapshot(normalized)
+  self._applyingSharedReplica = nil
+  if not applied then return false, why end
+  for _, row in ipairs(normalized.spawns) do
+    local record = self.spawns[row.id]
+    if record then
+      record.sharedAggroTarget, record.sharedAggroPhase = row.target, row.aggro
+      if not self._sharedFieldAuthority then
+        self:_applySharedAggroPresentation(row)
+        self:_acceptSharedAggroContact(row)
+      end
+    end
+  end
+  return true, why
+end
+
+function SpawnLogic:grantSharedFieldContact(mapId, id)
+  local pending = self.pendingSharedClaim
+  if not (pending and pending.map == mapId and pending.id == id) then return false end
+  self.pendingSharedClaim = nil
+  return self:_startBattle(pending.record, true)
+end
+
+function SpawnLogic:denySharedFieldContact(mapId, id)
+  local pending = self.pendingSharedClaim
+  if not (pending and pending.map == mapId and pending.id == id) then return false end
+  self.pendingSharedClaim = nil
+  local entity = self.entities[id]
+  if entity and entity.behaviorState then
+    entity.behaviorState.battlePending = false
+    entity.behaviorState.battlePendingAt = nil
+    Behavior.clearAggro(entity)
+  end
+  return true
+end
+
+function SpawnLogic:removeSharedFieldSpawn(id)
+  if self.pendingSharedClaim and self.pendingSharedClaim.id == id then
+    self.pendingSharedClaim = nil
+  end
+  return self:removeResidentFieldSpawn(id)
+end
+
+function SpawnLogic:resetSharedField(mapId)
+  if not boundedString(mapId, 96) then return false, "invalid map" end
+  self._sharedFieldSnapshots[mapId] = nil
+  self._sharedFieldRevisions[mapId] = nil
+  self._sharedFieldSignatures[mapId] = nil
+  self._residentFieldCache[mapId] = nil
+  return true
+end
+
+function SpawnLogic:clearSharedFieldProvider()
+  if self.activeMapId then self:_checkpointResidentMap(self.activeMapId) end
+  self._sharedFieldProvider = nil
+  self._sharedFieldActive = false
+  self._sharedFieldAuthority = nil
+  self._sharedLocalPlayerId = nil
+  self.pendingSharedClaim = nil
+  self._sharedFieldSnapshots = {}
+  self._sharedFieldRevisions = {}
+  self._sharedFieldSignatures = {}
+  for _, entity in pairs(self.entities or {}) do
+    local bx = entity and entity.behaviorState
+    if bx and (bx.aggroTargetId or bx.sharedAggroPhase) then
+      Behavior.clearAggro(entity)
     end
   end
   return true
@@ -3315,6 +3645,7 @@ function SpawnLogic:onStepped(ev)
 
   local every = Config.refillSteps(self.mod)
   if self.stepsOnMap % every == 0 then
+    if self._sharedFieldActive and not self._sharedFieldAuthority then return end
     local game = gameOf(self.mod)
     if game then
       local surface = self.surfaceInfo and self.surfaceInfo.surface
@@ -3371,6 +3702,7 @@ end
 
 function SpawnLogic:onBattleEnded()
   self.pendingBattle = nil
+  self.pendingSharedClaim = nil
 end
 
 function SpawnLogic:onCollision(allowed, ctx)
