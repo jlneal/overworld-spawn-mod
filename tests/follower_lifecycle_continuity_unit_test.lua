@@ -141,6 +141,31 @@ do
   end
 end
 
+-- The real boot event/update ordering must not classify a loaded save as a
+-- door queue. Followers are visible before the trainer commits a movement.
+do
+  local party = { { species = "A", hp = 10 }, { species = "B", hp = 10 } }
+  local ow, game = world(party)
+  local engine = engineFor(2)
+  engine:_queueMapEntry(game, ow, {
+    via = "boot", mapId = "TEST", map = ow.map,
+  })
+  check(engine._pendingImmediateMapEntry == true,
+    "boot entry requests immediate convoy materialization")
+  check(engine._pendingFreshMapEntry == false,
+    "boot entry is not a door queue")
+  engine._pendingMapTrailerSync = true
+  local updated = engine:update(game, ow, { force = true, source = "boot-proof" })
+  check(updated == true, "first boot update performs follower sync")
+  eq(#ow.pokepcTrailers, 2, "boot update creates the configured convoy")
+  for i, follower in ipairs(ow.pokepcTrailers) do
+    check(contains(ow.entities, follower),
+      "boot follower " .. i .. " is visible before movement")
+    check(not follower._wildsDoorQueued,
+      "boot follower " .. i .. " is not door-queued")
+  end
+end
+
 -- Fresh room transitions queue invisibly and release one follower per step.
 do
   local party = { { species = "A", hp = 10 }, { species = "B", hp = 10 } }

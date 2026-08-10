@@ -103,6 +103,7 @@ function ControlEngine.new(mod, deps)
   self._restoreState = nil
   self._pendingMapTrailerSync = false
   self._pendingFreshMapEntry = false
+  self._pendingImmediateMapEntry = false
   self._mapExitSnapshot = nil
   self._pendingConnectionHandoff = nil
   self._optCache = {}
@@ -1142,7 +1143,16 @@ function ControlEngine:_queueMapEntry(game, ow, ev)
   self._mapExitSnapshot = nil
   self._pendingConnectionHandoff = nil
   self._pendingFreshMapEntry = false
+  self._pendingImmediateMapEntry = false
   if ow then ow._wildsFollowerSeamActive = nil end
+  -- Loading a save is not a doorway transition: there is no prior room from
+  -- which followers should emerge. Materialize the convoy in valid trailing
+  -- cells on the first world update instead of leaving it door-queued until
+  -- the trainer begins walking.
+  if ev and ev.via == "boot" then
+    self._pendingImmediateMapEntry = true
+    return false
+  end
   if not (snapshot and ev and ev.via == "connection") then
     self._pendingFreshMapEntry = true
     return false
@@ -2410,9 +2420,15 @@ function ControlEngine:update(game, ow, opts)
     self:syncPlayerControlVisual(game, ow)
     if self._pendingMapTrailerSync or opts.mapEnter then
       local freshEntry = self._pendingFreshMapEntry == true
+      local immediateEntry = self._pendingImmediateMapEntry == true
       self._pendingMapTrailerSync = false
       self._pendingFreshMapEntry = false
-      self:syncTrailers(game, ow, { mapEnter = true, freshEntry = freshEntry })
+      self._pendingImmediateMapEntry = false
+      self:syncTrailers(game, ow, {
+        mapEnter = true,
+        freshEntry = freshEntry and not immediateEntry,
+        materializeImmediately = immediateEntry,
+      })
     else
       self:syncTrailers(game, ow, {})
     end
