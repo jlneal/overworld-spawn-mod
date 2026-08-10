@@ -2,6 +2,20 @@
 
 ## 1.12.2
 
+### Stable outdoor populations across connection seams
+
+- Outdoor wild populations are now map-owned rather than camera-owned: walking
+  far across a large route no longer recycles creatures behind the camera.
+- Engine-resident neighboring maps are populated before they become current and
+  rendered through the engine's neighbor-ghost transforms. Crossing a soft map
+  seam promotes those exact stable IDs, species, positions, and facings without
+  a reroll or spawn reveal.
+- Resident populations checkpoint through slot-scoped `mod.save`, including
+  consumed creatures and wandered positions. Doorways, caves, teleports, and
+  other non-neighbor transitions remain refresh boundaries.
+- Added `resident_field_unit_test.lua` for stable reconciliation, occupied-cell
+  deferral, stale revision rejection, save round trips, and ghost identity.
+
 ### Yellow door-exit follow — re-seeds walk the trail, never the building
 
 - Re-seeds (the collapse-heuristic re-form, map-entry rebuilds and the

@@ -83,6 +83,11 @@ There is no second settings store.
 | Sprite Style | Poke Followers / GSC · HGSS / PokeMMO · Pokédex | Poke Followers / GSC | Overworld sprite style for wilds and followers. |
 | Sprite Fade | Solid / Faded | Solid | Opacity of normal wild sprites (Solid = fully opaque). |
 | Town Pokémon | On / Off | On | Peaceful ambient Pokémon in safe towns and interiors. |
+
+Outdoor wild populations persist while traversing soft connection seams. Wilds
+visible in a neighboring map are prewarmed through the engine's resident-map
+surface and become the same battleable entities when that map becomes current;
+doors, caves, teleports, and other hard transitions refresh the local field.
 | Grass View | Above / Immersed | Immersed | Draw wilds above tall grass or immersed in it. |
 | Idle Mons | On / Off | On | Allow idle look behaviour. |
 | Roam Mons | On / Off | On | Allow wander behaviour. |

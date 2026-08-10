@@ -70,6 +70,12 @@ function SpawnLogic.new(mod, render)
   self.activeMapId = nil
   self.pendingBattle = nil
   self.nextId = 1
+  self.nextResidentSeed = 1
+  self._residentFieldActive = true
+  self._residentFieldCache = {}
+  self._residentFieldDeferred = {}
+  self._residentGhostEntities = {}
+  self._residentExit = nil
   self.grassCache = nil
   self.eligibleCache = nil
   self.regions = {}
@@ -1683,8 +1689,9 @@ function SpawnLogic:trySpawn(game, opts)
 
   local seq = self.nextId
   self.nextId = self.nextId + 1
-  -- Stable for the entity's full lifetime (idle→alert→chase→battle→cleanup).
-  local id = string.format("wilds_of_kanto_entity_%d", seq)
+  -- A shared-field import supplies the party's canonical stable id. Ordinary
+  -- local spawns retain the existing monotonic id lifecycle.
+  local id = opts.id or string.format("wilds_of_kanto_entity_%d", seq)
 
   local hidden = Behavior.isHidden(behavior)
   local record = {
@@ -1882,20 +1889,28 @@ function SpawnLogic:trySpawnWater(game, opts)
   local occupancy = self:rebuildOccupancy(ow)
   local minWaterSep = Config.waterMinSpacing(self.mod)
 
-  local x, y, reason = Grass.pickFree(
-    ow.map, ow.entities, ow.player,
-    Config.DEFAULTS.min_player_distance, nil, zoneCells,
-    Config.DEFAULTS.max_player_distance,
-    function(r) self.state:noteReject(r) end,
-    {
-      mode = "water",
-      occupiedSpawns = self:_occupiedSpawnCoords(mapId),
-      minSeparation = minWaterSep,
-      strictSeparation = true,
-      separationMetric = "manhattan",
-      preferFar = true,
-      occupancy = occupancy,
-    })
+  local x, y, reason
+  if opts.x ~= nil and opts.y ~= nil then
+    x, y = opts.x, opts.y
+    if occupancy:isOccupied(x, y) or occupancy:isReserved(x, y) then
+      return nil, "rejected: occupied water tile"
+    end
+  else
+    x, y, reason = Grass.pickFree(
+      ow.map, ow.entities, ow.player,
+      Config.DEFAULTS.min_player_distance, nil, zoneCells,
+      Config.DEFAULTS.max_player_distance,
+      function(r) self.state:noteReject(r) end,
+      {
+        mode = "water",
+        occupiedSpawns = self:_occupiedSpawnCoords(mapId),
+        minSeparation = minWaterSep,
+        strictSeparation = true,
+        separationMetric = "manhattan",
+        preferFar = true,
+        occupancy = occupancy,
+      })
+  end
   if not x then
     -- Retry against full water cache once (still with strict spacing).
     x, y, reason = Grass.pickFree(
@@ -1936,7 +1951,11 @@ function SpawnLogic:trySpawnWater(game, opts)
   end
 
   local maxSame = WaterSpawn.maxSameSpecies(target)
-  local pick = WaterSpawn.pickForZone(self.waterZonePools, zone, {
+  local pick = opts.species and {
+    species = opts.species, level = opts.level or 1,
+    source = opts.encounterKind or "water",
+    encounterSource = opts.encounterSource or "SHARED_FIELD",
+  } or WaterSpawn.pickForZone(self.waterZonePools, zone, {
     recentSpecies = self.recentWaterSpecies,
     speciesCounts = self:_speciesCountsOnMap(mapId, true),
     maxSameSpecies = maxSame,
@@ -1967,7 +1986,7 @@ function SpawnLogic:trySpawnWater(game, opts)
   local waterAggChance = Config.get(self.mod, "water_aggressive_chance")
                       or Config.DEFAULTS.water_aggressive_chance or 0.15
   local safariActive = self:_safariActive(game, ow, mapId)
-  local behavior = Behavior.pick(species, Surface.WATER, {
+  local behavior = opts.behavior or Behavior.pick(species, Surface.WATER, {
     safari = safariActive,
     enable_idle = true,
     enable_wander = true,
@@ -1989,7 +2008,7 @@ function SpawnLogic:trySpawnWater(game, opts)
 
   local seq = self.nextId
   self.nextId = self.nextId + 1
-  local id = string.format("wilds_of_kanto_entity_%d", seq)
+  local id = opts.id or string.format("wilds_of_kanto_entity_%d", seq)
 
   local shoreDist = WaterSpawn.distanceAt(self.shoreDistance, x, y)
   local record = {
@@ -2035,7 +2054,7 @@ function SpawnLogic:trySpawnWater(game, opts)
   entity.surfaceVisualOffset = 2
   entity.waterSink = 2
   entity.hasWaterSprite = self:_entityHasCompatibleWaterSprite(entity)
-  SpawnFx.begin(entity, SpawnFx.KIND.WATER)
+  if not opts.residentImport then SpawnFx.begin(entity, SpawnFx.KIND.WATER) end
   entity.canTriggerBattle = true
   record.facing = entity.facing
   record.canTriggerBattle = true
@@ -2469,8 +2488,69 @@ function SpawnLogic:testSpawn(species, opts)
   return result
 end
 
+local RESIDENT_SAVE_KEY = "resident_field_v1"
+
+function SpawnLogic:_saveResidentField()
+  if not (self.mod and self.mod.save and self.mod.save.set) then return false end
+  local payload = {
+    version = 1,
+    nextSeed = self.nextResidentSeed,
+    maps = self._residentFieldCache or {},
+  }
+  return pcall(function() self.mod.save:set(RESIDENT_SAVE_KEY, payload) end)
+end
+
+function SpawnLogic:_loadResidentField()
+  if not (self.mod and self.mod.save and self.mod.save.get) then return false end
+  local ok, payload = pcall(function()
+    return self.mod.save:get(RESIDENT_SAVE_KEY)
+  end)
+  if not (ok and type(payload) == "table" and payload.version == 1
+      and type(payload.maps) == "table") then return false end
+  self._residentFieldCache = payload.maps
+  self.nextResidentSeed = math.max(self.nextResidentSeed,
+    tonumber(payload.nextSeed) or 1)
+  return true
+end
+
+function SpawnLogic:_checkpointResidentMap(mapId)
+  if not mapId or mapId ~= self.activeMapId then return false end
+  local snapshot = self:residentFieldSnapshot(mapId)
+  if not snapshot then return false end
+  self._residentFieldCache[mapId] = snapshot
+  self:_saveResidentField()
+  return true
+end
+
+function SpawnLogic:_captureResidentExit(mapId)
+  local neighbors = {}
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  for _, nb in ipairs((ow and ow.neighbors) or {}) do
+    if nb.map and nb.map.id then neighbors[nb.map.id] = true end
+  end
+  self._residentExit = { map = mapId, neighbors = neighbors }
+end
+
+function SpawnLogic:_seedResidentNeighbors()
+  for _, mapId in ipairs(self:residentNeighborMaps()) do
+    if not self._residentFieldCache[mapId] then
+      self:seedResidentNeighborField(mapId)
+    end
+  end
+  self:syncResidentFieldGhosts()
+  self:_saveResidentField()
+end
+
 function SpawnLogic:onMapEntered(ev)
   local mapId = ev.mapId
+  local exit = self._residentExit
+  local soft = exit and exit.neighbors and exit.neighbors[mapId] == true
+  if exit and exit.map ~= mapId and not soft and not self._residentRestoring then
+    self:resetResidentField()
+  end
+  local resident = (soft or self._residentRestoring)
+    and self._residentFieldCache[mapId] or nil
   if self.activeMapId and self.activeMapId ~= mapId then
     self:_clearMap(self.activeMapId)
   end
@@ -2484,6 +2564,7 @@ function SpawnLogic:onMapEntered(ev)
   self.targetSpawnCount = 0
   self.surfaceInfo = nil
   self.pendingBattle = nil
+  self._residentFieldRevision = resident and resident.revision or 0
 
   self:_clearMap(mapId)
   if self.overlay then self.overlay:clear() end
@@ -2515,10 +2596,21 @@ function SpawnLogic:onMapEntered(ev)
     self.state:markError(err)
     if self.hud then self.hud:markMapEnter() end
     self:_restoreVanillaEncounters("initializeForMap error")
+  elseif resident then
+    local applied, applyErr = self:applyResidentFieldSnapshot(resident)
+    if not applied then self:_warn("resident field restore: %s", tostring(applyErr)) end
   end
+  if not resident then self:_checkpointResidentMap(mapId) end
+  self:_seedResidentNeighbors()
+  self._residentExit = nil
+  self._residentRestoring = nil
 end
 
 function SpawnLogic:onMapExited(ev)
+  if ev.mapId then
+    self:_checkpointResidentMap(ev.mapId)
+    self:_captureResidentExit(ev.mapId)
+  end
   if ev.mapId then self:_clearMap(ev.mapId) end
   if self.overlay then self.overlay:clear() end
   -- Safari flee state must not leak onto the next map.
@@ -2549,6 +2641,8 @@ function SpawnLogic:onSaveLoaded()
   self:clearAll()
   self.activeMapId = nil
   self.stepsOnMap = 0
+  self:_loadResidentField()
+  self._residentRestoring = true
   if self.browser then self.browser:invalidateIndex() end
   local world = self.mod.world
   if not world or not world.overworld then return end
@@ -2814,6 +2908,313 @@ function SpawnLogic:_startBattle(record)
   return true
 end
 
+-- A renderer-free copy of a resident map population.
+-- Entity clocks win over records while a wander step is in flight.
+function SpawnLogic:residentFieldSnapshot(requestedMap)
+  local mapId = requestedMap or self.activeMapId
+  if not mapId then return nil end
+  if mapId ~= self.activeMapId then
+    self._residentFieldCache = self._residentFieldCache or {}
+    if self._residentFieldCache[mapId] then return self._residentFieldCache[mapId] end
+    return self:seedResidentNeighborField(mapId)
+  end
+  local out = { map = mapId, revision = self._residentFieldRevision or 0, spawns = {} }
+  for _, id in ipairs(self.byMap[mapId] or {}) do
+    local record, entity = self.spawns[id], self.entities[id]
+    if record and record.state == Config.STATE.AVAILABLE
+       and not record.testSpawn and not record.caveScenery then
+      out.spawns[#out.spawns + 1] = {
+        id = tostring(record.id), map = mapId,
+        species = record.species, level = record.level,
+        x = (entity and entity.cellX) or record.x,
+        y = (entity and entity.cellY) or record.y,
+        facing = (entity and entity.facing) or record.facing or "down",
+        behavior = record.behavior,
+        surface = record.surface,
+        kind = record.surface == Surface.WATER and "water" or "grass",
+      }
+    end
+  end
+  table.sort(out.spawns, function(a, b) return a.id < b.id end)
+  return out
+end
+
+-- Generate an unloaded-but-resident neighbor population without changing the
+-- active map's SpawnLogic state. The cache accepts this roll once, so crossing
+-- the seam promotes the exact population that was already visible.
+function SpawnLogic:seedResidentNeighborField(mapId)
+  local game = gameOf(self.mod)
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  if not (game and ow and ow.neighbors) then return nil end
+  local map
+  for _, nb in ipairs(ow.neighbors) do
+    if nb.map and nb.map.id == mapId then map = nb.map break end
+  end
+  if not map then return nil end
+  local encDef = self:_encDef(mapId, game)
+  local info = Surface.resolve(game, map, encDef)
+  if not (info and info.supported and info.encounterKind) then return nil end
+  local cells
+  if info.tileMode == "water" then cells = Grass.waterCells(map)
+  elseif info.tileMode == "walkable" then cells = Grass.caveCells(map)
+  else cells = Grass.cells(map) end
+  if not cells or #cells == 0 then return nil end
+
+  local blocked = {}
+  for _, obj in ipairs(map.def.objects or {}) do
+    if obj.x ~= nil and obj.y ~= nil then blocked[obj.x .. ":" .. obj.y] = true end
+  end
+  for _, warp in ipairs(map.def.warps or {}) do
+    if warp.x ~= nil and warp.y ~= nil then blocked[warp.x .. ":" .. warp.y] = true end
+  end
+  local target = SpawnRegions.targetCount({
+    eligibleTiles = #cells, minVisible = Config.minVisible(self.mod),
+    maxVisible = Config.maxVisible(self.mod),
+    tilesPerAdditional = Config.tilesPerAdditional(self.mod),
+    density = Config.spawnDensity(self.mod),
+    mapSpan = math.max(map.widthCells or 0, map.heightCells or 0),
+  })
+  local shuffled = {}
+  for i, cell in ipairs(cells) do shuffled[i] = cell end
+  for i = #shuffled, 2, -1 do
+    local j = math.random(i); shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+  end
+
+  local out, used = { map = mapId, revision = 0, spawns = {} }, {}
+  for _, cell in ipairs(shuffled) do
+    if #out.spawns >= target then break end
+    local key = cell.x .. ":" .. cell.y
+    local separated = not blocked[key]
+    for _, prior in ipairs(used) do
+      if Grass.chebyshev(cell.x, cell.y, prior.x, prior.y)
+           < SpawnRegions.minSeparation() then separated = false break end
+    end
+    if separated then
+      local pick = EncounterPick.pick(encDef, nil, info.encounterKind)
+      if pick then
+        local behavior = Behavior.pick(pick.species, info.surface, {
+          enable_idle = true, enable_wander = true,
+          enable_aggressive = Config.get(self.mod, "enable_aggressive") ~= false,
+          enable_hidden = Config.get(self.mod, "enable_hidden") ~= false,
+          enable_water_aggressive = Config.get(self.mod, "enable_aggressive") ~= false,
+          hiddenCaveAvailable = info.surface == Surface.CAVE,
+        })
+        local id = "wf_" .. tostring(self.nextResidentSeed)
+        self.nextResidentSeed = self.nextResidentSeed + 1
+        out.spawns[#out.spawns + 1] = {
+          id = id, map = mapId, species = pick.species, level = pick.level,
+          x = cell.x, y = cell.y,
+          facing = ({ "down", "up", "left", "right" })[math.random(4)],
+          behavior = behavior, surface = info.surface,
+          kind = info.encounterKind == "water" and "water" or "grass",
+        }
+        used[#used + 1] = cell
+      end
+    end
+  end
+  self._residentFieldCache = self._residentFieldCache or {}
+  self._residentFieldCache[mapId] = out
+  return out
+end
+
+function SpawnLogic:residentNeighborMaps()
+  local out = {}
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  for _, nb in ipairs((ow and ow.neighbors) or {}) do
+    if nb.map and nb.map.id then out[#out + 1] = nb.map.id end
+  end
+  return out
+end
+
+-- Add visual-only wilds to the engine's proven neighbor ghost surface. The
+-- engine owns nb.ox/nb.oy and therefore the exact seam transform.
+function SpawnLogic:syncResidentFieldGhosts()
+  if not self._residentFieldActive then return end
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  if not (ow and ow.neighbors and ow.ghosts) then return end
+  for i = #ow.ghosts, 1, -1 do
+    if ow.ghosts[i].wildsResidentFieldGhost then table.remove(ow.ghosts, i) end
+  end
+  self._residentGhostEntities = self._residentGhostEntities or {}
+  local liveKeys = {}
+  local game = gameOf(self.mod)
+  for _, nb in ipairs(ow.neighbors) do
+    local snapshot = self._residentFieldCache and self._residentFieldCache[nb.map.id]
+    local peers = {}
+    for _, row in ipairs((snapshot and snapshot.spawns) or {}) do
+      if not Behavior.isHidden(row.behavior) then
+        local key = nb.map.id .. ":" .. row.id
+        liveKeys[key] = true
+        local entity = self._residentGhostEntities[key]
+        if not entity then
+          local record = {
+            id = row.id, mapId = nb.map.id, species = row.species,
+            level = row.level, x = row.x, y = row.y, facing = row.facing,
+            behavior = row.behavior, surface = row.surface,
+            encounterKind = row.kind, visibleSprite = true,
+            hiddenEncounter = false, state = Config.STATE.AVAILABLE,
+          }
+          local ok, made = pcall(self.render.makeEntity, self.render, game, record)
+          if ok then entity = made; self._residentGhostEntities[key] = entity end
+        end
+        if entity then
+          entity.cellX, entity.cellY = row.x, row.y
+          entity.px, entity.py = row.x * 16, row.y * 16
+          entity.facing = row.facing
+          entity.canTriggerBattle = false
+          entity.wildsResidentFieldGhost = true
+          peers[#peers + 1] = entity
+          ow.ghosts[#ow.ghosts + 1] = {
+            npc = entity, map = nb.map, ox = nb.ox, oy = nb.oy,
+            peers = peers, wildsResidentFieldGhost = true,
+          }
+        end
+      end
+    end
+  end
+  for key in pairs(self._residentGhostEntities) do
+    if not liveKeys[key] then self._residentGhostEntities[key] = nil end
+  end
+end
+
+local function residentIdentity(record, row)
+  return record and record.species == row.species
+    and record.level == row.level and record.behavior == row.behavior
+    and record.surface == row.surface
+end
+
+-- A resident row may land on a cell occupied during map setup. Keep the row,
+-- defer its local materialization/move until that transient obstruction has
+-- cleared. This avoids both partial snapshot failure and overlapping blocking
+-- entities without inventing a different local population.
+function SpawnLogic:_applyResidentFieldRow(row, game)
+  local record, entity = self.spawns[row.id], self.entities[row.id]
+  local occupancy = self:rebuildOccupancy()
+  local moved = record and entity
+    and (record.x ~= row.x or record.y ~= row.y or entity.facing ~= row.facing)
+  if moved and occupancy then
+    local occupied = occupancy.isOccupied
+      and occupancy:isOccupied(row.x, row.y, entity)
+    local reserved = occupancy.isReserved
+      and occupancy:isReserved(row.x, row.y, entity)
+    if occupied or reserved then return false, "occupied" end
+  end
+
+  if record and entity then
+    if moved then
+      if self.occupancy then self.occupancy:releaseEntity(entity) end
+      record.x, record.y, record.facing = row.x, row.y, row.facing
+      Movement.stop(entity, "RESIDENT_FIELD")
+      entity.cellX, entity.cellY = row.x, row.y
+      entity.px, entity.py = row.x * 16, row.y * 16
+      entity.targetX, entity.targetY = nil, nil
+      entity.facing = row.facing
+    end
+    return true
+  end
+
+  local opts = {
+    id = row.id, x = row.x, y = row.y,
+    species = row.species, level = row.level, behavior = row.behavior,
+    encounterKind = row.kind, force = true,
+    readinessProbe = true, residentImport = true,
+  }
+  local created, err
+  if row.surface == Surface.WATER then
+    created, err = self:trySpawnWater(game, opts)
+  else
+    created, err = self:trySpawn(game, opts)
+  end
+  return created ~= nil, err
+end
+
+function SpawnLogic:retryResidentFieldDeferred()
+  local mapId = self.activeMapId
+  local deferred = self._residentFieldDeferred
+    and self._residentFieldDeferred[mapId]
+  if not deferred then return 0 end
+  local game = gameOf(self.mod)
+  local remaining, applied = {}, 0
+  for id, row in pairs(deferred) do
+    local ok = self:_applyResidentFieldRow(row, game)
+    if ok then
+      applied = applied + 1
+    else
+      remaining[id] = row
+    end
+  end
+  self._residentFieldDeferred[mapId] = next(remaining) and remaining or nil
+  if applied > 0 then
+    self:rebuildOccupancy()
+    self:_recountRegions()
+  end
+  return applied
+end
+
+-- Reconcile one canonical population without rebuilding unchanged entities.
+-- This is what keeps half-second movement snapshots from looking like spawns.
+function SpawnLogic:applyResidentFieldSnapshot(snapshot)
+  if type(snapshot) ~= "table" or type(snapshot.spawns) ~= "table" then
+    return false, "invalid snapshot"
+  end
+  local mapId = snapshot.map
+  self._residentFieldCache = self._residentFieldCache or {}
+  self._residentFieldCache[mapId] = snapshot
+  if mapId ~= self.activeMapId then return true, "cached" end
+  local revision = tonumber(snapshot.revision) or 0
+  if revision < (self._residentFieldRevision or 0) then return true, "stale" end
+  local wanted = {}
+  for _, row in ipairs(snapshot.spawns) do wanted[row.id] = row end
+  local remove = {}
+  for _, id in ipairs(self.byMap[mapId] or {}) do
+    local record = self.spawns[id]
+    local row = wanted[id]
+    if record and (not row or not residentIdentity(record, row)) then
+      remove[#remove + 1] = id
+    end
+  end
+  for _, id in ipairs(remove) do self:_despawn(id, true) end
+
+  local game = gameOf(self.mod)
+  local deferred = {}
+  for _, row in ipairs(snapshot.spawns) do
+    local applied = self:_applyResidentFieldRow(row, game)
+    if not applied then deferred[row.id] = row end
+  end
+  self._residentFieldDeferred = self._residentFieldDeferred or {}
+  self._residentFieldDeferred[mapId] = next(deferred) and deferred or nil
+  self:rebuildOccupancy()
+  self:_recountRegions()
+  self._residentFieldActive = true
+  self._residentFieldRevision = revision
+  if next(deferred) then return true, "deferred" end
+  return true
+end
+
+function SpawnLogic:removeResidentFieldSpawn(id)
+  if self.spawns[id] then self:_despawn(id, true); self:_recountRegions() end
+  return true
+end
+
+function SpawnLogic:resetResidentField()
+  self._residentFieldActive = true
+  self._residentFieldRevision = nil
+  self._residentFieldCache = {}
+  self._residentFieldDeferred = {}
+  self._residentGhostEntities = {}
+  local world = self.mod.world
+  local ow = world and world.overworld and world:overworld()
+  if ow and ow.ghosts then
+    for i = #ow.ghosts, 1, -1 do
+      if ow.ghosts[i].wildsResidentFieldGhost then table.remove(ow.ghosts, i) end
+    end
+  end
+  return true
+end
+
 function SpawnLogic:_despawnFar(ow)
   -- Despawn only entities far behind the player so long routes can refill
   -- ahead without popping in nearby. Never larger than map span.
@@ -2872,6 +3273,10 @@ function SpawnLogic:onStepped(ev)
     return
   end
 
+  -- Retry canonical placements after the player's completed step has vacated
+  -- any client-local obstruction. A still-occupied row simply stays deferred.
+  if self._residentFieldActive then self:retryResidentFieldDeferred() end
+
   if not self.state.initialized and ow and ow.map then
     local game = gameOf(self.mod)
     local ok, err = pcall(self.initializeForMap, self, ev.mapId, game)
@@ -2901,7 +3306,8 @@ function SpawnLogic:onStepped(ev)
   self.stepsOnMap = self.stepsOnMap + 1
 
   if ow then
-    self:_despawnFar(ow)
+    -- Resident populations are map-owned, not camera-owned. Never recycle a
+    -- row merely because the player walked to the far side of a large map.
     self:_wander(ow)
   end
 
@@ -2941,6 +3347,8 @@ function SpawnLogic:onStepped(ev)
       end
     end
   end
+  local snapshot = self:residentFieldSnapshot(ev.mapId)
+  if snapshot then self._residentFieldCache[ev.mapId] = snapshot end
 end
 
 function SpawnLogic:_logDiag()

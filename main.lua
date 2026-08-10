@@ -175,6 +175,7 @@ return function(mod)
     -- installed AFTER our handler returns.  Defer the restore + reinstall
     -- to the first game step so all external mods have loaded.
     pcall(function() follower:processPendingExternalModCleanup() end)
+    pcall(function() logic:syncResidentFieldGhosts() end)
   end)
 
   mod.events:on("battle.ended", function()
