@@ -386,6 +386,15 @@ return function(mod)
   mod.exports.resolveFollowerSprite = function(opts)
     return follower.spriteService:resolveFollowerSprite(opts or {})
   end
+  mod.exports.convoySnapshot = function(game)
+    return follower.control:convoySnapshot(game, game and game.overworld)
+  end
+  mod.exports.spawnRemoteFollower = function(game, spec)
+    return follower.control:spawnRemoteFollower(game, spec)
+  end
+  mod.exports.removeRemoteFollower = function(game, npc)
+    return follower.control:removeRemoteFollower(game, npc)
+  end
   mod.exports.hud = hud
   mod.exports.overlay = overlay
   mod.exports.devOverlay = devOverlay

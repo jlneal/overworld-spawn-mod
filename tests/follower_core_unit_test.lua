@@ -68,6 +68,7 @@ modules.debug_log = {
 local Constants = V.require("follower/constants")
 local State = V.require("follower/state")
 local Selection = V.require("follower/selection")
+local ControlEngine = V.require("follower/control_engine")
 local Compatibility = V.require("follower/compatibility")
 local Lifecycle = V.require("follower/lifecycle")
 local Follower = V.require("follower/init")
@@ -168,6 +169,85 @@ do
 
   game.save.party = {}
   check(selection:getActiveFollowerMon(game, true) == nil, "empty party → nil")
+end
+
+----------------------------------------------------------------
+-- Transport-neutral remote follower presentation seam
+----------------------------------------------------------------
+do
+  local control = ControlEngine.new(V.mod, {})
+  local first = { species = "RATTATA", hp = 8 }
+  local second = { species = "PIDGEY", hp = 12, form = "normal" }
+  local function map(id)
+    return { id = id, inBounds = function(_, x, y)
+      return x >= 0 and x < 10 and y >= 0 and y < 10
+    end }
+  end
+  local current, previous = map("ROUTE_2"), map("VIRIDIAN_CITY")
+  local trailers = {
+    { pokepcTrailerKind = "mon", pokepcMon = first,
+      cellX = 5, cellY = 1, facing = "left" },
+    { pokepcTrailerKind = "mon", pokepcMon = second,
+      cellX = 5, cellY = 10, targetX = 5, targetY = 11,
+      facing = "down", moving = true, hopStep = true, stepFrames = 8 },
+    { pokepcTrailerKind = "trainer", cellX = 4, cellY = 1 },
+  }
+  local snapshot = control:convoySnapshot(nil, {
+    map = current, pokepcTrailers = trailers,
+    _wildsFollowerSeamActive = true,
+    neighbors = { { map = previous, ox = 0, oy = 160 } },
+  })
+  eq(#snapshot, 2, "convoy snapshot contains only visible Pokémon")
+  eq(snapshot[1].map, "ROUTE_2", "a crossed follower carries its current map")
+  eq(snapshot[2].map, "VIRIDIAN_CITY",
+     "a seam straggler carries the connected map it still occupies")
+  eq(snapshot[2].y, 1, "stitched cells are translated into the straggler map")
+  eq(snapshot[2].hop, true, "snapshot preserves ledge-hop presentation")
+  eq(snapshot[2].fast, true, "snapshot preserves follower step pace")
+  check(snapshot[1].hp == nil and snapshot[1].level == nil
+        and snapshot[1].nickname == nil and snapshot[1].moves == nil,
+        "snapshot excludes private gameplay state")
+
+  local oldNpc = package.loaded["src.world.NPC"]
+  local oldRenderer = package.loaded["src.render.SpriteRenderer"]
+  local npcMethods = {
+    update = function() end,
+    pose = function(self)
+      return self.sprite, self.px, self.py, self.facing, 0, false
+    end,
+  }
+  package.loaded["src.world.NPC"] = {
+    new = function(_, _, def)
+      return setmetatable({ id = def.name, cellX = def.x, cellY = def.y,
+        px = def.x * 16, py = def.y * 16, facing = "down" },
+        { __index = npcMethods })
+    end,
+    walkPhase = function() return 0 end,
+  }
+  package.loaded["src.render.SpriteRenderer"] = {
+    new = function(def) return { def = def } end,
+  }
+  control.resolveFollowerSprite = function()
+    return { id = "remote", image = {}, frames = 6, walker = true }
+  end
+  local game = { data = {}, overworld = {
+    map = map("PALLET"), npcs = {}, entities = {},
+  } }
+  local remote = control:spawnRemoteFollower(game, {
+    species = "PIKACHU", x = 8, y = 9, facing = "right",
+  })
+  check(remote ~= nil, "Wilds constructs a remote display follower")
+  eq(remote.mmoRemoteFollower, true, "remote follower has an explicit role")
+  eq(remote.pokepcTrailer, false, "remote follower is outside the local convoy")
+  eq(remote.passable, true, "remote follower cannot block either player")
+  eq(#game.overworld.npcs, 1, "remote follower enters the NPC list")
+  eq(#game.overworld.entities, 1, "remote follower enters the draw list")
+  check(control:removeRemoteFollower(game, remote),
+        "the companion owner can remove its follower")
+  eq(#game.overworld.npcs, 0, "remote removal clears the NPC list")
+  eq(#game.overworld.entities, 0, "remote removal clears the draw list")
+  package.loaded["src.world.NPC"] = oldNpc
+  package.loaded["src.render.SpriteRenderer"] = oldRenderer
 end
 
 ----------------------------------------------------------------

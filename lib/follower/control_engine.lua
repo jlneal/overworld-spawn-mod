@@ -110,6 +110,7 @@ function ControlEngine.new(mod, deps)
   self._talkWrapped = false
   self._owUpdateWrapped = false
   self._inControlUpdate = false
+  self._remoteTrailerSeq = 0
   -- "overworld" = OverworldController.update owns trailer ticks;
   -- "pikachu_follower" = fallback when OW wrap is unavailable.
   self._trailerUpdateOwner = nil
@@ -994,6 +995,88 @@ function ControlEngine:_followerMapCell(ow, x, y)
     end
   end
   return nil
+end
+
+--- Return a bounded display-only view of the local Pokémon convoy.
+-- The contract intentionally excludes nickname, level, HP, moves, DVs, OT,
+-- and inventory data. Companion renderers need only art identity, the occupied
+-- map/cell, and enough movement state to reproduce the current step.
+function ControlEngine:convoySnapshot(game, ow)
+  game = game or self:_game()
+  ow = ow or (game and game.overworld)
+  local out = {}
+  for _, npc in ipairs((ow and ow.pokepcTrailers) or {}) do
+    local mon = npc and npc.pokepcTrailerKind ~= "trainer" and npc.pokepcMon
+    if mon and mon.species and #out < 6 then
+      local x = npc.moving and npc.targetX or npc.cellX
+      local y = npc.moving and npc.targetY or npc.cellY
+      if x ~= nil and y ~= nil then
+        local occupiedMap = ow and ow.map
+        local localX, localY = x, y
+        if occupiedMap then
+          local resolved, rx, ry = self:_followerMapCell(ow, x, y)
+          if resolved then occupiedMap, localX, localY = resolved, rx, ry end
+        end
+        out[#out + 1] = {
+          species = mon.species,
+          form = mon.form,
+          shiny = isShinyMon(mon) and true or false,
+          map = occupiedMap and occupiedMap.id or nil,
+          x = localX,
+          y = localY,
+          facing = npc.facing or "down",
+          fast = (tonumber(npc.stepFrames) or 16) <= 8,
+          hop = npc.moving == true and npc.hopStep == true,
+        }
+      end
+    end
+  end
+  return out
+end
+
+--- Construct one display-only follower owned by a companion mod.
+-- Wilds owns sprite resolution; the caller owns movement and removal. The
+-- entity is explicitly outside pokepcTrailers so local follower lifecycle code
+-- can never mistake another player's Pokémon for part of this save.
+function ControlEngine:spawnRemoteFollower(game, spec)
+  local ow = game and game.overworld
+  if not (ow and ow.map and type(spec) == "table" and spec.species) then
+    return nil
+  end
+  self._remoteTrailerSeq = self._remoteTrailerSeq + 1
+  local slot = 1000 + self._remoteTrailerSeq
+  local mon = {
+    species = spec.species,
+    form = spec.form,
+    shiny = spec.shiny == true,
+    hp = 1,
+  }
+  local npc = self:makeTrailer(game, ow, spec.x or 0, spec.y or 0,
+                               spec.facing or "down", "mon", mon, slot)
+  if not npc then return nil end
+  npc.pokepcTrailer = false
+  npc.wildsFollower = false
+  npc.mmoRemoteFollower = true
+  npc.pokepcTalkablePikachu = false
+  npc.passable = true
+  npc._wildsFollowerStepOwned = nil
+  rawset(npc, "update", nil) -- restore NPC:update; the companion supplies targets
+  table.insert(ow.npcs, npc)
+  table.insert(ow.entities, npc)
+  return npc
+end
+
+function ControlEngine:removeRemoteFollower(game, npc)
+  local ow = game and game.overworld
+  if not (ow and npc) then return false end
+  local function removeIdentity(list)
+    for i = #(list or {}), 1, -1 do
+      if list[i] == npc then table.remove(list, i) end
+    end
+  end
+  removeIdentity(ow.npcs)
+  removeIdentity(ow.entities)
+  return true
 end
 
 --- Surface-aware cell check for Wilds Pokémon trailers only.
