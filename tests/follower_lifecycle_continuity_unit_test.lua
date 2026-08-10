@@ -377,6 +377,37 @@ do
   testOptions.follower_stacking = nil
 end
 
+-- An unreachable ordinary target must not make a follower pace between two
+-- cells. Moving away is valid only when the bounded route search proves the
+-- rest of the detour (as in the tree-line fixture below).
+do
+  local mon = { species = "POCKET", hp = 10 }
+  local follower = trailer(mon, 1, 1, 1)
+  follower.facing = "down"
+  local ow, game = world({ mon }, { follower }, { { x = 3, y = 1 } })
+  local allowed = { ["1,1"] = true, ["1,2"] = true, ["3,1"] = true }
+  ow.map = testMap()
+  ow.map.isWalkableCell = function(_, x, y)
+    return allowed[tostring(x) .. "," .. tostring(y)] == true
+  end
+  local engine = engineFor(1)
+  testOptions.follower_stacking = "disallow"
+  local started = engine:_assignTrailerStep(
+    game, ow, follower, 3, 1, "land", "party_trailer", 1, "down")
+  check(started == true and follower.targetY == 2,
+    "disconnected ordinary pocket may take one reservation sidestep")
+  ControlEngine.advanceTrailerStep(follower, ow.map, ow.entities)
+  local corrected = engine:_assignTrailerStep(
+    game, ow, follower, 3, 1, "land", "party_trailer", 1, "down")
+  check(corrected == true and follower.targetY == 1,
+    "one corrective reversal remains available")
+  ControlEngine.advanceTrailerStep(follower, ow.map, ow.entities)
+  engine:syncTrailers(game, ow, {})
+  check(follower.moving == false,
+    "second stable-target reversal cannot continue a two-cell pace")
+  testOptions.follower_stacking = nil
+end
+
 -- A ledge-separated follower can route around a tree line even when the first
 -- correct step temporarily increases its distance from the trail goal.
 do

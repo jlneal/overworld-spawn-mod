@@ -1264,6 +1264,11 @@ local function placeTrailerAt(npc, x, y, facing)
   npc.moving = false
   npc.progress = 0
   npc.hopStep = nil
+  npc._wildsLastStepFromX, npc._wildsLastStepFromY = nil, nil
+  npc._wildsLastStepToX, npc._wildsLastStepToY = nil, nil
+  npc._wildsLastStepGoalX, npc._wildsLastStepGoalY = nil, nil
+  npc._wildsAssignedGoalX, npc._wildsAssignedGoalY = nil, nil
+  npc._wildsReverseStreak = 0
   if facing then npc.facing = facing end
 end
 
@@ -1277,6 +1282,12 @@ function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
                                           cellFree)
   local sx, sy = npc.cellX or 0, npc.cellY or 0
   if sx == gx and sy == gy then return nil end
+  local function reversesStableGoal(nx, ny)
+    return (npc._wildsReverseStreak or 0) >= 1
+      and npc._wildsLastStepToX == sx and npc._wildsLastStepToY == sy
+      and npc._wildsLastStepGoalX == gx and npc._wildsLastStepGoalY == gy
+      and npc._wildsLastStepFromX == nx and npc._wildsLastStepFromY == ny
+  end
   local deltas = {
     up = { 0, -1 }, down = { 0, 1 }, left = { -1, 0 }, right = { 1, 0 },
   }
@@ -1320,6 +1331,7 @@ function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
       local nx, ny = action.x, action.y
       local key = tostring(nx) .. "," .. tostring(ny)
       if not seen[key]
+         and (node.first ~= nil or not reversesStableGoal(nx, ny))
          and (not cellFree or cellFree(nx, ny, npc))
          and self:isFollowerCellAllowed(game, ow, npc, nx, ny, {
            surface = surface, role = role,
@@ -1351,8 +1363,15 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
                                         cellFree)
   local cx, cy = npc.cellX or 0, npc.cellY or 0
   local dx, dy = gx - cx, gy - cy
+  local function reversesStableGoal(sx, sy)
+    return (npc._wildsReverseStreak or 0) >= 1
+      and npc._wildsLastStepToX == cx and npc._wildsLastStepToY == cy
+      and npc._wildsLastStepGoalX == gx and npc._wildsLastStepGoalY == gy
+      and npc._wildsLastStepFromX == sx and npc._wildsLastStepFromY == sy
+  end
   local function allowed(sx, sy)
-    return (not cellFree or cellFree(sx, sy, npc))
+    return not reversesStableGoal(sx, sy)
+      and (not cellFree or cellFree(sx, sy, npc))
       and self:isFollowerCellAllowed(game, ow, npc, sx, sy, {
       surface = surface, role = role,
     })
@@ -1391,7 +1410,8 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
          and Collision and Collision.DELTA and Collision.DELTA[dir] then
         local delta = Collision.DELTA[dir]
         local hx, hy = cx + delta[1] * 2, cy + delta[2] * 2
-        if (not cellFree or cellFree(hx, hy, npc))
+        if not reversesStableGoal(hx, hy)
+           and (not cellFree or cellFree(hx, hy, npc))
            and self:isFollowerCellAllowed(game, ow, npc, hx, hy, {
           surface = surface, role = role,
         }) then
@@ -1449,10 +1469,10 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
       game, ow, npc, gx, gy, surface, role, cellFree)
     if routed then return routed end
   end
-  -- The route search could not prove that any ledge landing reaches the goal.
-  -- Do not fall back to an isolated hop: on a bidirectional/reverse-jump
-  -- ledge, that creates an endless A→B→A oscillation. Ordinary walk steps
-  -- remain a safe bounded-search fallback for distant goals.
+  -- The route search could not prove that a ledge landing reaches the goal,
+  -- so never fall back to an isolated hop. Ordinary steps retain the legacy
+  -- fallback needed while convoy reservations drain; the stable-goal reverse
+  -- guard above prevents that fallback from pacing over the same edge.
   pool = walkable
   if #pool == 0 then
     return nil
@@ -1500,6 +1520,21 @@ function ControlEngine.advanceTrailerStep(npc, _map, _entities, diag)
   npc.px = (fromX + (toX - fromX) * t) * 16
   npc.py = (fromY + (toY - fromY) * t) * 16
   if npc.progress >= frames then
+    local reversedPrevious = npc._wildsLastStepToX == fromX
+      and npc._wildsLastStepToY == fromY
+      and npc._wildsLastStepFromX == toX
+      and npc._wildsLastStepFromY == toY
+      and npc._wildsLastStepGoalX == npc._wildsAssignedGoalX
+      and npc._wildsLastStepGoalY == npc._wildsAssignedGoalY
+    if reversedPrevious then
+      npc._wildsReverseStreak = (npc._wildsReverseStreak or 0) + 1
+    else
+      npc._wildsReverseStreak = 0
+    end
+    npc._wildsLastStepFromX, npc._wildsLastStepFromY = fromX, fromY
+    npc._wildsLastStepToX, npc._wildsLastStepToY = toX, toY
+    npc._wildsLastStepGoalX = npc._wildsAssignedGoalX
+    npc._wildsLastStepGoalY = npc._wildsAssignedGoalY
     npc.cellX, npc.cellY = toX, toY
     npc.px, npc.py = toX * 16, toY * 16
     npc.targetX, npc.targetY = nil, nil
@@ -2236,6 +2271,7 @@ function ControlEngine:_assignTrailerStep(game, ow, npc, gx, gy, surface, role,
   npc.targetX = step.x
   npc.targetY = step.y
   npc._wildsGoalX, npc._wildsGoalY = gx, gy
+  npc._wildsAssignedGoalX, npc._wildsAssignedGoalY = gx, gy
   -- When _pickTrailerStep already identified this as a ledge hop the
   -- target coordinates, hop flag, and goal chain are already set for the
   -- two-cell landing; skip the secondary ledge re-detection.
