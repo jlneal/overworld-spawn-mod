@@ -31,9 +31,11 @@ package.loaded["src.world.NPC"] = {
 }
 
 local modules = {}
+local testOptions = {}
 local V = { mod = { id = "overworld_wild_spawns", path = ".",
   log = { info = function() end, warn = function() end },
-  options = { get = function() end }, events = { on = function() end },
+  options = { get = function(_, key) return testOptions[key] end },
+  events = { on = function() end },
   exports = {} }, path = "." }
 function V.require(name)
   if modules[name] then return modules[name] end
@@ -62,12 +64,13 @@ local function engineFor(count)
     engineMode = function() return "follow" end,
   } })
 end
-local function testMap()
+local function testMap(blocked)
   return {
     id = "TEST", def = { id = "TEST", tileset = "OVERWORLD" },
     inBounds = function(_, x, y) return x >= 0 and y >= 0 and x < 12 and y < 12 end,
     isWalkableCell = function(_, x, y)
       return x >= 0 and y >= 0 and x < 12 and y < 12
+        and not (blocked and blocked[tostring(x) .. "," .. tostring(y)])
     end,
     isWaterCell = function() return false end,
   }
@@ -210,6 +213,145 @@ do
     "same-species replacement binds the correct party object")
   check(not contains(ow.entities, oldFollower),
     "same-species deposited follower is removed")
+end
+
+-- DISALLOW resolves an impossible one-cell reversal in physical order;
+-- ALLOW preserves party order by permitting the required overlap.
+do
+  local function corridorMap()
+    return {
+      id = "CORRIDOR", def = { id = "CORRIDOR", tileset = "OVERWORLD" },
+      inBounds = function(_, x, y) return x >= 0 and x < 12 and y == 5 end,
+      isWalkableCell = function(_, x, y) return x >= 0 and x < 12 and y == 5 end,
+      isWaterCell = function() return false end,
+    }
+  end
+  local party, followers, goals = {}, {}, {}
+  for i = 1, 6 do
+    party[i] = { species = "REVERSE" .. i, hp = 10 }
+    followers[i] = trailer(party[i], 2 + i, 5, i)
+    goals[i] = { x = 2 + i, y = 5 }
+  end
+  local ow, game = world(party, followers, goals)
+  ow.map = corridorMap()
+  ow.player.cellX, ow.player.cellY, ow.player.facing = 2, 5, "right"
+  ow.pokepcTrailHead = { x = 2, y = 5 }
+  local engine = engineFor(6)
+  testOptions.follower_stacking = "disallow"
+
+  local unique = true
+  local function inspectReservations()
+    local occupied = {}
+    for _, follower in ipairs(followers) do
+      local x = follower.moving and follower.targetX or follower.cellX
+      local y = follower.moving and follower.targetY or follower.cellY
+      local key = tostring(x) .. "," .. tostring(y)
+      if occupied[key] then unique = false end
+      occupied[key] = true
+    end
+  end
+  for x = 3, 9 do
+    ow.player.moving, ow.player.targetX, ow.player.targetY = true, x, 5
+    engine:syncTrailers(game, ow, {})
+    engine:advanceAllTrailers(ow)
+    engine:_chainCatchUpSteps(game, ow)
+    inspectReservations()
+    ow.player.cellX, ow.player.cellY = x, 5
+    ow.player.moving, ow.player.targetX, ow.player.targetY = false, nil, nil
+  end
+  check(unique, "DISALLOW keeps corridor reservations unique")
+  engine:syncTrailers(game, ow, {})
+  check(ow._wildsFollowerPhysicalMode == true,
+    "DISALLOW records temporary physical order")
+  eq(ow._wildsFollowerPhysicalOrder[1], followers[6],
+    "nearest physical follower becomes temporary slot one")
+
+  ow.player.moving, ow.player.targetX, ow.player.targetY = true, 10, 5
+  engine:syncTrailers(game, ow, {})
+  local moving = 0
+  for _, follower in ipairs(followers) do if follower.moving then moving = moving + 1 end end
+  eq(moving, 6, "DISALLOW releases the physical train on one cadence")
+  ow.player.cellX, ow.player.cellY = 10, 5
+  ow.player.moving, ow.player.targetX, ow.player.targetY = false, nil, nil
+  for _ = 1, 120 do
+    engine:syncTrailers(game, ow, {})
+    engine:advanceAllTrailers(ow)
+    engine:_chainCatchUpSteps(game, ow)
+    inspectReservations()
+  end
+  check(unique, "DISALLOW catch-up remains non-overlapping")
+  for rank, originalIndex in ipairs({ 6, 5, 4, 3, 2, 1 }) do
+    eq(followers[originalIndex].cellX, 10 - rank,
+      "physical follower rank " .. rank .. " settles behind trainer")
+  end
+
+  testOptions.follower_stacking = "allow"
+  engine._optCache = {}
+  engine:onOptionsChanged({ key = "follower_stacking", game = game })
+  check(ow._wildsFollowerPhysicalMode == nil,
+    "switching to ALLOW retires physical order without rebuilding")
+  for i, follower in ipairs(followers) do
+    eq(ow.pokepcTrailers[i], follower,
+      "stacking mode switch preserves follower object " .. i)
+    check(contains(ow.entities, follower),
+      "stacking mode switch keeps follower " .. i .. " visible")
+  end
+  testOptions.follower_stacking = nil
+end
+
+-- At a bend, a blocked primary axis falls back to legal progress.
+do
+  local mon = { species = "A", hp = 10 }
+  local follower = trailer(mon, 1, 1, 1)
+  local ow, game = world({ mon }, { follower }, { { x = 2, y = 2 } })
+  ow.map = testMap({ ["2,1"] = true })
+  ow.player.cellX, ow.player.cellY = 3, 2
+  ow.pokepcTrailHead = { x = 3, y = 2 }
+  local engine = engineFor(1)
+  testOptions.follower_stacking = "disallow"
+  engine:syncTrailers(game, ow, { catchUp = true })
+  check(follower.moving == true, "bent-corridor follower begins an alternate step")
+  eq(follower.targetX, 1, "bent-corridor alternate step keeps x")
+  eq(follower.targetY, 2, "bent-corridor alternate step advances y")
+  testOptions.follower_stacking = nil
+end
+
+-- A compact two-column knot continues resolving after the trainer stops.
+do
+  local party, followers = {}, {}
+  local starts = {
+    { 7, 4 }, { 8, 4 }, { 7, 5 }, { 8, 5 }, { 7, 6 }, { 8, 6 },
+  }
+  local goals = {
+    { x = 5, y = 6 }, { x = 5, y = 7 }, { x = 5, y = 8 },
+    { x = 5, y = 9 }, { x = 5, y = 10 }, { x = 5, y = 11 },
+  }
+  for i = 1, 6 do
+    party[i] = { species = "KNOT" .. i, hp = 10 }
+    followers[i] = trailer(party[i], starts[i][1], starts[i][2], i)
+  end
+  local ow, game = world(party, followers, goals)
+  local engine = engineFor(6)
+  testOptions.follower_stacking = "disallow"
+  local sawMotion = false
+  for _ = 1, 240 do
+    engine:syncTrailers(game, ow, {})
+    for _, follower in ipairs(followers) do
+      if follower.moving then sawMotion = true end
+    end
+    engine:advanceAllTrailers(ow)
+    engine:_chainCatchUpSteps(game, ow)
+  end
+  check(sawMotion, "stationary trainer lets a knotted convoy move")
+  local occupied = {}
+  for i, follower in ipairs(followers) do
+    eq(follower.cellX, goals[i].x, "knotted follower " .. i .. " reaches goal x")
+    eq(follower.cellY, goals[i].y, "knotted follower " .. i .. " reaches goal y")
+    local key = tostring(follower.cellX) .. "," .. tostring(follower.cellY)
+    check(not occupied[key], "knotted followers finish without overlap at " .. key)
+    occupied[key] = true
+  end
+  testOptions.follower_stacking = nil
 end
 
 if failures > 0 then os.exit(1) end

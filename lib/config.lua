@@ -35,6 +35,7 @@ Config.DEFAULTS = {
   follow_control = "trainer", -- trainer | pokemon
   trainer_trail = false,
   follower_count = 1, -- 0–6 extra party trailers
+  follower_stacking = "disallow", -- allow | disallow
   -- Peaceful ambient NPCs in towns / safe interiors (not wild battles).
   town_pokemon = true,
   -- Legacy key kept for save migration only (Mon Sprites toggle).

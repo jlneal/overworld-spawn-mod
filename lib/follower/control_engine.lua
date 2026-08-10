@@ -175,6 +175,13 @@ function ControlEngine:onOptionsChanged(payload)
   end
 
   local game = (payload and payload.game) or self:_game()
+  if payload and payload.key == "follower_stacking" then
+    -- This is a routing-policy change, not a convoy-composition change.
+    -- Re-evaluate in place so switching modes never makes the train blink.
+    local ow = game and game.overworld
+    if ow then pcall(function() self:syncTrailers(game, ow, { catchUp = true }) end) end
+    return
+  end
   if game then
     -- Mirror mod.options → game.save, then rebuild active trailers.
     pcall(function() self:alignSaveFromOptions(game) end)
@@ -214,6 +221,10 @@ function ControlEngine:followerCount(game)
     end
   end
   return 1
+end
+
+function ControlEngine:followerStackingAllowed()
+  return tostring(self:_opt("follower_stacking", "disallow")):lower() == "allow"
 end
 
 --- Programmatic API: write through Settings (options + save mirror).
@@ -1739,6 +1750,9 @@ function ControlEngine:syncTrailers(game, ow, opts)
   end
 
   if dirty then
+    ow._wildsFollowerPhysicalMode = nil
+    ow._wildsFollowerCrossing = nil
+    ow._wildsFollowerPhysicalOrder = nil
     trailers = self:_reconcileTrailers(game, ow, trailers, want, anchor, facing)
     ow.pokepcTrailHead = { x = anchor.cellX, y = anchor.cellY }
     self._lastSyncedCount = wantN
@@ -1784,6 +1798,9 @@ function ControlEngine:syncTrailers(game, ow, opts)
   -- game.ready/save initialization does not set freshEntry, so followers are
   -- placed immediately behind the trainer when a save first opens.
   if opts.freshEntry and #trailers > 0 then
+    ow._wildsFollowerPhysicalMode = nil
+    ow._wildsFollowerCrossing = nil
+    ow._wildsFollowerPhysicalOrder = nil
     local goals = {}
     for i, npc in ipairs(trailers) do
       placeTrailerAt(npc, anchor.cellX, anchor.cellY, facing)
@@ -1881,12 +1898,81 @@ function ControlEngine:syncTrailers(game, ow, opts)
   -- next goal shift). Mid-step trailers are left to advanceAllTrailers.
   local Collision = tryRequire("src.world.Collision")
   local goals = ow.pokepcTrailCells or {}
+  -- Followers are passable to the trainer, which makes a one-cell corridor
+  -- reversal impossible to resolve in party order without overlap. In
+  -- DISALLOW mode, hold the train while the trainer crosses it, then assign
+  -- trail slots nearest-first until the next hidden reset. ALLOW keeps party
+  -- order and permits the overlap required by that topology.
+  local allowFollowerStacking = self:followerStackingAllowed()
+  if allowFollowerStacking then
+    ow._wildsFollowerPhysicalMode = nil
+    ow._wildsFollowerCrossing = nil
+    ow._wildsFollowerPhysicalOrder = nil
+  end
+  local playerCells = {}
+  if p.cellX ~= nil and p.cellY ~= nil then
+    playerCells[tostring(p.cellX) .. "," .. tostring(p.cellY)] = true
+  end
+  if p.moving and p.targetX ~= nil and p.targetY ~= nil then
+    playerCells[tostring(p.targetX) .. "," .. tostring(p.targetY)] = true
+  end
+  local crossingNow = false
+  for _, npc in ipairs(trailers) do
+    local nx = npc.moving and npc.targetX or npc.cellX
+    local ny = npc.moving and npc.targetY or npc.cellY
+    if not allowFollowerStacking and not npc._wildsDoorQueued
+       and nx ~= nil and ny ~= nil
+       and playerCells[tostring(nx) .. "," .. tostring(ny)] then
+      crossingNow = true
+      break
+    end
+  end
+  if crossingNow then
+    ow._wildsFollowerPhysicalMode = true
+    ow._wildsFollowerCrossing = true
+    ow._wildsFollowerPhysicalOrder = nil
+  elseif ow._wildsFollowerPhysicalMode and ow._wildsFollowerCrossing then
+    ow._wildsFollowerCrossing = nil
+    local remaining, order = {}, {}
+    for _, npc in ipairs(trailers) do remaining[#remaining + 1] = npc end
+    for i = 1, #trailers do
+      local goal = goals[i]
+      local bestIndex, bestDistance
+      for j, npc in ipairs(remaining) do
+        local nx = npc.moving and npc.targetX or npc.cellX
+        local ny = npc.moving and npc.targetY or npc.cellY
+        local distance = goal and math.abs((nx or 0) - goal.x)
+          + math.abs((ny or 0) - goal.y) or j
+        if bestDistance == nil or distance < bestDistance then
+          bestIndex, bestDistance = j, distance
+        end
+      end
+      order[i] = table.remove(remaining, bestIndex or 1)
+    end
+    ow._wildsFollowerPhysicalOrder = order
+  end
+  local physicalSlots
+  if ow._wildsFollowerPhysicalMode then
+    physicalSlots = {}
+    if crossingNow or not ow._wildsFollowerPhysicalOrder then
+      for _, npc in ipairs(trailers) do
+        physicalSlots[npc] = {
+          x = npc.moving and npc.targetX or npc.cellX,
+          y = npc.moving and npc.targetY or npc.cellY,
+        }
+      end
+    else
+      for i, npc in ipairs(ow._wildsFollowerPhysicalOrder) do
+        if npc and goals[i] then physicalSlots[npc] = goals[i] end
+      end
+    end
+  end
   -- A translated train can momentarily become geometrically out of order
   -- while its members catch up at different speeds. During seam settlement,
   -- reserve both occupied cells and in-flight targets so no trailer can enter
   -- a cell until its current occupant has actually vacated it.
   local seamReservations
-  if ow._wildsFollowerSeamActive then
+  if ow._wildsFollowerSeamActive or not allowFollowerStacking then
     seamReservations = {}
     if p.moving and p.targetX ~= nil and p.targetY ~= nil then
       -- The convoy may enter the trainer's origin on the same cadence while
@@ -1896,10 +1982,12 @@ function ControlEngine:syncTrailers(game, ow, opts)
       seamReservations[tostring(p.cellX) .. "," .. tostring(p.cellY)] = p
     end
     for _, trailer in ipairs(trailers) do
-      if not trailer.moving and trailer.cellX ~= nil and trailer.cellY ~= nil then
+      if not trailer._wildsDoorQueued and not trailer.moving
+         and trailer.cellX ~= nil and trailer.cellY ~= nil then
         seamReservations[tostring(trailer.cellX) .. "," .. tostring(trailer.cellY)] = trailer
       end
-      if trailer.moving and trailer.targetX ~= nil and trailer.targetY ~= nil then
+      if not trailer._wildsDoorQueued and trailer.moving
+         and trailer.targetX ~= nil and trailer.targetY ~= nil then
         seamReservations[tostring(trailer.targetX) .. "," .. tostring(trailer.targetY)] = trailer
       end
     end
@@ -1920,11 +2008,19 @@ function ControlEngine:syncTrailers(game, ow, opts)
       if seamReservations[key] == npc then seamReservations[key] = nil end
     end
   end
-  for i, npc in ipairs(trailers) do
+  local trailerIndex = {}
+  for i, npc in ipairs(trailers) do trailerIndex[npc] = i end
+  local movementOrder = trailers
+  if physicalSlots and ow._wildsFollowerPhysicalOrder then
+    movementOrder = ow._wildsFollowerPhysicalOrder
+  end
+  for _, npc in ipairs(movementOrder) do
+    local i = trailerIndex[npc]
     if npc.moving then
       -- Trailer update owns px/py mid-step; do not overwrite.
     else
-      local cell = goals[i] or { x = anchor.cellX, y = anchor.cellY }
+      local cell = (physicalSlots and physicalSlots[npc]) or goals[i]
+        or { x = anchor.cellX, y = anchor.cellY }
       local gx, gy = cell.x, cell.y
       local role = npc.wildsFollowerRole or "party_trailer"
       if not self:isFollowerCellAllowed(game, ow, npc, gx, gy, {
@@ -2044,11 +2140,53 @@ function ControlEngine:_chainCatchUpSteps(game, ow, stepClock)
   stepClock = stepClock or (p and (p.stepFramesCur or p.stepFrames)) or 16
   local surface = self:_trailSurface(ow, game)
   local assigned = 0
-  for i, npc in ipairs(trailers) do
+  local allowFollowerStacking = self:followerStackingAllowed()
+  local reservations
+  if not allowFollowerStacking then
+    reservations = {}
+    if p and p.moving and p.targetX ~= nil and p.targetY ~= nil then
+      reservations[tostring(p.targetX) .. "," .. tostring(p.targetY)] = p
+    elseif p and p.cellX ~= nil and p.cellY ~= nil then
+      reservations[tostring(p.cellX) .. "," .. tostring(p.cellY)] = p
+    end
+    for _, follower in ipairs(trailers) do
+      if not follower._wildsDoorQueued then
+        local x = follower.moving and follower.targetX or follower.cellX
+        local y = follower.moving and follower.targetY or follower.cellY
+        if x ~= nil and y ~= nil then
+          reservations[tostring(x) .. "," .. tostring(y)] = follower
+        end
+      end
+    end
+  end
+  local function cellFree(x, y, npc)
+    if not reservations then return true end
+    local owner = reservations[tostring(x) .. "," .. tostring(y)]
+    return owner == nil or owner == npc
+  end
+  local function release(x, y, npc)
+    if not reservations then return end
+    local key = tostring(x) .. "," .. tostring(y)
+    if reservations[key] == npc then reservations[key] = nil end
+  end
+  local function reserve(x, y, npc)
+    if reservations and x ~= nil and y ~= nil then
+      reservations[tostring(x) .. "," .. tostring(y)] = npc
+    end
+  end
+  local trailerIndex, physicalGoal = {}, {}
+  for i, npc in ipairs(trailers) do trailerIndex[npc] = i end
+  local movementOrder = trailers
+  if ow._wildsFollowerPhysicalOrder then
+    movementOrder = ow._wildsFollowerPhysicalOrder
+    for i, npc in ipairs(movementOrder) do physicalGoal[npc] = goals[i] end
+  end
+  for _, npc in ipairs(movementOrder) do
+    local i = trailerIndex[npc]
     if npc and not npc.moving then
       local gx, gy = npc._wildsGoalX, npc._wildsGoalY
       if gx == nil then
-        local cell = goals[i]
+        local cell = physicalGoal[npc] or goals[i]
         if cell then gx, gy = cell.x, cell.y end
       end
       if gx ~= nil then
@@ -2056,9 +2194,13 @@ function ControlEngine:_chainCatchUpSteps(game, ow, stepClock)
         if far > 0 and self:isFollowerCellAllowed(game, ow, npc, gx, gy, {
           surface = surface, role = npc.wildsFollowerRole or "party_trailer",
         }) then
+          local originX, originY = npc.cellX, npc.cellY
           local ok = self:_assignTrailerStep(game, ow, npc, gx, gy, surface,
-            npc.wildsFollowerRole or "party_trailer", stepClock, facing)
+            npc.wildsFollowerRole or "party_trailer", stepClock, facing,
+            cellFree)
           if ok then
+            release(originX, originY, npc)
+            reserve(npc.targetX, npc.targetY, npc)
             -- Chain at catch-up cadence for normal steps; ledge hops keep
             -- full-length frames so the arc animation plays out properly.
             if not npc.hopStep then

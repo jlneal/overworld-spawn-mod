@@ -334,12 +334,18 @@ function SettingsMenus:_applyFollowerCount(game, value)
   self:_setOption("follower_count", n, game)
 end
 
+function SettingsMenus:_applyFollowerStacking(game, value)
+  value = tostring(value):lower() == "allow" and "allow" or "disallow"
+  self:_setOption("follower_stacking", value, game)
+end
+
 function SettingsMenus:_openFollowersRoot(game)
   local mod = self.mod
   local menus = self
   local control = optGet(mod, "follow_control", "trainer")
   local trail = optGet(mod, "trainer_trail", false) == true
   local count = tonumber(optGet(mod, "follower_count", 1)) or 1
+  local stacking = tostring(optGet(mod, "follower_stacking", "disallow"))
 
   local countChoices = {}
   for i = 0, 6 do
@@ -379,6 +385,18 @@ function SettingsMenus:_openFollowersRoot(game)
       current = count,
       right = tostring(count),
       apply = function(v) menus:_applyFollowerCount(game, v) end,
+    },
+    {
+      label = "STACKING",
+      stepper = true,
+      wrap = true,
+      choices = {
+        { label = "ALLOW", value = "allow" },
+        { label = "DISALLOW", value = "disallow" },
+      },
+      current = stacking,
+      right = stacking:upper(),
+      apply = function(v) menus:_applyFollowerStacking(game, v) end,
     },
     { label = "CANCEL", onSelect = function() end },
   }
@@ -889,7 +907,7 @@ end
 
 -- Keys shown in each submenu (for tests / docs).
 SettingsMenus.FOLLOWERS_OPTION_KEYS = {
-  "follow_control", "trainer_trail", "follower_count",
+  "follow_control", "trainer_trail", "follower_count", "follower_stacking",
 }
 SettingsMenus.WILDS_OPTION_KEYS = {
   "enabled", "spawn_density", "random_encounters", "water_spawns",

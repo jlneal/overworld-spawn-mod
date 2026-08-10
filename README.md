@@ -63,6 +63,7 @@ There is no second settings store.
 | Control Mode | Trainer / Pokémon | Trainer | Who you control in the overworld. |
 | Trainer Trail | On / Off | Off | When controlling a Pokémon, the trainer follows behind. |
 | Followers | 0–6 | 1 | Extra party Pokémon trailing the leader. |
+| Follower Stacking | Allow / Disallow | Disallow | Allow overlap to preserve party order in impossible tight-space reversals, or keep followers physically separate and temporarily use nearest-first order. |
 | Leader | Party menu | — | Choose the lead follower from the party menu. |
 
 > Sprite Color (Colored / Classic) was removed: follower, wild, ambient, and

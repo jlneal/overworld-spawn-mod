@@ -14,7 +14,8 @@
 -- All options are live-toggleable through Mod Manager (mod.options_changed).
 --
 -- UI submenu mapping (both write the SAME mod.options keys):
---   Poke Followers EX → follow_control, trainer_trail, follower_count
+--   Poke Followers EX → follow_control, trainer_trail, follower_count,
+--                       follower_stacking
 --                       (+ Leader via party menu hint)
 --   Wilds of Kanto    → enabled, spawn_density, random_encounters,
 --                       water_spawns, cave_spawns, sprite_style, sprite_fade,
@@ -87,6 +88,17 @@ return {
       { "6", 6 },
     },
     description = "Number of additional party Pokémon following the active leader.",
+  },
+  {
+    key = "follower_stacking",
+    label = "Follower Stack",
+    type = "choice",
+    default = "disallow",
+    choices = {
+      { "Allow", "allow" },
+      { "Disallow", "disallow" },
+    },
+    description = "Allow overlap to preserve party order in tight spaces, or keep followers physically separate and temporarily use nearest-first order.",
   },
   {
     key = "spawn_density",
