@@ -1257,6 +1257,62 @@ local function placeTrailerAt(npc, x, y, facing)
   if facing then npc.facing = facing end
 end
 
+--- Find the first ordinary walk step on a bounded shortest path to the goal.
+-- The greedy picker below is excellent for compact trains, but a follower
+-- separated by ledges may need to move sideways or briefly away from its goal
+-- to route around trees. Ledge commands remain owned by _pickTrailerStep.
+function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
+                                          cellFree)
+  local sx, sy = npc.cellX or 0, npc.cellY or 0
+  if sx == gx and sy == gy then return nil end
+  local deltas = {
+    up = { 0, -1 }, down = { 0, 1 }, left = { -1, 0 }, right = { 1, 0 },
+  }
+  local queue = { { x = sx, y = sy, first = nil } }
+  local seen = { [tostring(sx) .. "," .. tostring(sy)] = true }
+  local head, visited = 1, 0
+
+  while head <= #queue and visited < 128 do
+    local node = queue[head]
+    head, visited = head + 1, visited + 1
+    local dirs = { "up", "down", "left", "right" }
+    table.sort(dirs, function(a, b)
+      local da, db = deltas[a], deltas[b]
+      local ad = math.abs(gx - (node.x + da[1]))
+        + math.abs(gy - (node.y + da[2]))
+      local bd = math.abs(gx - (node.x + db[1]))
+        + math.abs(gy - (node.y + db[2]))
+      if ad ~= bd then return ad < bd end
+      if (a == npc.facing) ~= (b == npc.facing) then return a == npc.facing end
+      return a < b
+    end)
+    for _, dir in ipairs(dirs) do
+      local delta = deltas[dir]
+      local nx, ny = node.x + delta[1], node.y + delta[2]
+      local key = tostring(nx) .. "," .. tostring(ny)
+      if not seen[key]
+         and (not cellFree or cellFree(nx, ny, npc))
+         and self:isFollowerCellAllowed(game, ow, npc, nx, ny, {
+           surface = surface, role = role,
+         }) then
+        local first = node.first or dir
+        if nx == gx and ny == gy then
+          local firstDelta = deltas[first]
+          return {
+            dir = first,
+            x = sx + firstDelta[1], y = sy + firstDelta[2],
+            dist = math.abs(gx - (sx + firstDelta[1]))
+              + math.abs(gy - (sy + firstDelta[2])),
+          }
+        end
+        seen[key] = true
+        queue[#queue + 1] = { x = nx, y = ny, first = first }
+      end
+    end
+  end
+  return nil
+end
+
 --- Pick the next adjacent cell for a trailer moving toward (gx, gy).
 -- Tries the goal axis first, then the other axis, then the current facing,
 -- so trailers navigate corners and shorelines instead of freezing (or
@@ -1347,6 +1403,24 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
   -- side/back steps that move AWAY from the goal; the hop is the correct
   -- path forward.
   local pool = (bestHop < bestWalkable) and hops or walkable
+  -- During seam settlement, a reserved primary step is normally the preceding
+  -- follower's slot. Wait for it to drain instead of routing around the train
+  -- and changing its physical order. Outside a seam, detours also untangle a
+  -- compacted train; terrain-blocked paths may always detour.
+  local primaryX, primaryY = cx, cy
+  if math.abs(dx) >= math.abs(dy) and dx ~= 0 then
+    primaryX = cx + (dx > 0 and 1 or -1)
+  elseif dy ~= 0 then
+    primaryY = cy + (dy > 0 and 1 or -1)
+  end
+  local routeReservationClear = not cellFree
+    or cellFree(primaryX, primaryY, npc)
+  if pool ~= hops
+     and (not ow._wildsFollowerSeamActive or routeReservationClear) then
+    local routed = self:_routeTrailerStep(
+      game, ow, npc, gx, gy, surface, role, cellFree)
+    if routed then return routed end
+  end
   if #pool == 0 then
     pool = (pool == hops) and walkable or hops
   end
@@ -1575,6 +1649,51 @@ local function compositionDirty(trailers, want)
     end
   end
   return false
+end
+
+--- Make pokepcTrailers the sole ownership record for local convoy entities.
+-- Battle/map restoration may reinsert an older trailer into the world lists
+-- after the live convoy has already been reconciled. Remove those stale
+-- objects, collapse duplicate list entries, and keep door-queued followers
+-- intentionally absent until their trail slot opens.
+function ControlEngine:_normalizeTrailerMembership(ow, trailers)
+  trailers = trailers or (ow and ow.pokepcTrailers) or {}
+  if not ow then return 0 end
+  local owned = {}
+  for _, npc in ipairs(trailers) do owned[npc] = true end
+
+  local removed = 0
+  local function normalize(list)
+    local out, seen = {}, {}
+    for _, entity in ipairs(list or {}) do
+      if entity and entity.pokepcTrailer then
+        if owned[entity] and not entity._wildsDoorQueued and not seen[entity] then
+          out[#out + 1] = entity
+          seen[entity] = true
+        else
+          removed = removed + 1
+        end
+      else
+        out[#out + 1] = entity
+      end
+    end
+    -- Recover an owned follower dropped from one list by an engine restore.
+    for _, npc in ipairs(trailers) do
+      if not npc._wildsDoorQueued and not seen[npc] then
+        out[#out + 1] = npc
+        seen[npc] = true
+      end
+    end
+    return out
+  end
+
+  ow.npcs = normalize(ow.npcs)
+  ow.entities = normalize(ow.entities)
+  if removed > 0 then
+    self.diag.orphanMembershipPurges =
+      (self.diag.orphanMembershipPurges or 0) + removed
+  end
+  return removed
 end
 
 local function trailerMatches(t, spec)
@@ -2054,7 +2173,7 @@ function ControlEngine:syncTrailers(game, ow, opts)
       end
     end
   end
-  return true
+  self:_normalizeTrailerMembership(ow, trailers)
 end
 
 --- Assign one step for a trailer toward (gx, gy). Corner-navigates, handles

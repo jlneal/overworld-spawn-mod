@@ -215,6 +215,42 @@ do
     "same-species deposited follower is removed")
 end
 
+-- Battle/map restoration cannot leave stale or duplicated local followers.
+do
+  local a, b, staleMon = { species = "A", hp = 10 },
+    { species = "B", hp = 10 }, { species = "STALE", hp = 10 }
+  local first, second = trailer(a, 5, 6, 1), trailer(b, 5, 7, 2)
+  local stale = trailer(staleMon, 9, 9, 3)
+  local ow, game = world({ a, b }, { first, second },
+    { { x = 5, y = 6 }, { x = 5, y = 7 } })
+  ow.npcs[#ow.npcs + 1] = stale
+  ow.entities[#ow.entities + 1] = stale
+  ow.npcs[#ow.npcs + 1] = first
+  ow.entities[#ow.entities + 1] = first
+  local engine = engineFor(2)
+  engine:syncTrailers(game, ow, {})
+  check(not contains(ow.npcs, stale) and not contains(ow.entities, stale),
+    "unowned restored follower is purged from both world lists")
+  local firstNpcCount, firstEntityCount = 0, 0
+  for _, value in ipairs(ow.npcs) do if value == first then firstNpcCount = firstNpcCount + 1 end end
+  for _, value in ipairs(ow.entities) do
+    if value == first then firstEntityCount = firstEntityCount + 1 end
+  end
+  eq(firstNpcCount, 1, "owned follower has one NPC membership")
+  eq(firstEntityCount, 1, "owned follower has one draw membership")
+  check((engine.diag.orphanMembershipPurges or 0) >= 4,
+    "membership repair is observable in diagnostics")
+
+  second._wildsDoorQueued = true
+  engine:_normalizeTrailerMembership(ow, ow.pokepcTrailers)
+  check(not contains(ow.npcs, second) and not contains(ow.entities, second),
+    "door-queued follower remains intentionally hidden")
+  second._wildsDoorQueued = nil
+  engine:_normalizeTrailerMembership(ow, ow.pokepcTrailers)
+  check(contains(ow.npcs, second) and contains(ow.entities, second),
+    "owned follower dropped by restore is reattached")
+end
+
 -- DISALLOW resolves an impossible one-cell reversal in physical order;
 -- ALLOW preserves party order by permitting the required overlap.
 do
@@ -313,6 +349,33 @@ do
   check(follower.moving == true, "bent-corridor follower begins an alternate step")
   eq(follower.targetX, 1, "bent-corridor alternate step keeps x")
   eq(follower.targetY, 2, "bent-corridor alternate step advances y")
+  testOptions.follower_stacking = nil
+end
+
+-- A ledge-separated follower can route around a tree line even when the first
+-- correct step temporarily increases its distance from the trail goal.
+do
+  local mon = { species = "ROUTER", hp = 10 }
+  local follower = trailer(mon, 1, 1, 1)
+  follower.facing = "right"
+  local blockers = { ["2,0"] = true, ["2,1"] = true, ["2,2"] = true }
+  local ow, game = world({ mon }, { follower }, { { x = 5, y = 1 } })
+  ow.map = testMap(blockers)
+  ow.player.cellX, ow.player.cellY = 6, 1
+  ow.pokepcTrailHead = { x = 6, y = 1 }
+  local engine = engineFor(1)
+  testOptions.follower_stacking = "disallow"
+  engine:syncTrailers(game, ow, { catchUp = true })
+  check(follower.moving == true, "tree-detour follower starts routing")
+  eq(follower.targetX, 1, "tree-detour first step does not enter the blocker")
+  eq(follower.targetY, 2, "tree-detour first step moves away from the goal")
+  for _ = 1, 160 do
+    engine:advanceAllTrailers(ow)
+    engine:syncTrailers(game, ow, { catchUp = true })
+  end
+  eq(follower.cellX, 5, "tree-detour follower reaches goal x")
+  eq(follower.cellY, 1, "tree-detour follower reaches goal y")
+  check(follower.moving == false, "tree-detour follower rejoins the convoy")
   testOptions.follower_stacking = nil
 end
 
