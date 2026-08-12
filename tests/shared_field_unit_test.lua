@@ -42,6 +42,7 @@ local modules = {
   spawn_state = {}, debug_log = {}, diagnostics = {}, spawn_regions = {},
   voxel_adapter = {}, spawn_fx = {}, water_spawn = {}, animated_sprites = {},
   cell_occupancy = {}, followers_water_compat = {}, cave_reachability = {},
+  campaign_admission = { admit = function() return true end },
   safari_compat = {
     STATUS = { INACTIVE = "INACTIVE", ACTIVE = "ACTIVE", FALLBACK_VANILLA = "FALLBACK" },
     status = function() return "INACTIVE" end,

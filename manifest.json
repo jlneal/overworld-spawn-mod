@@ -9,7 +9,7 @@
   "game_version": ">=0.0.0-0 <2.0.0",
   "priority": 80,
   "dependencies": [],
-  "optional_dependencies": [],
+  "optional_dependencies": ["rby_shared_campaign"],
   "conflicts": [],
   "permissions": ["engine_internals"],
   "affects_link": false,

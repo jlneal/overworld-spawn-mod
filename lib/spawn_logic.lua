@@ -26,6 +26,7 @@ local CellOccupancy = V.require("cell_occupancy")
 local FollowersWaterCompat = V.require("followers_water_compat")
 local CaveReachability = V.require("cave_reachability")
 local SafariCompat = V.require("safari_compat")
+local CampaignAdmission = V.require("campaign_admission")
 
 local SpawnLogic = {}
 SpawnLogic.__index = SpawnLogic
@@ -2750,6 +2751,11 @@ function SpawnLogic:_startBattle(record, sharedGranted)
     return false
   end
   if self.pendingBattle then return false end
+
+  -- Campaign safety policy runs before a shared claim or any local actor
+  -- mutation. A player with no Pokemon may be returned home while this exact
+  -- visible spawn remains available for somebody else or a later retry.
+  if not CampaignAdmission.admit(self.mod, "overworld") then return false end
 
   -- A shared encounter opens only after the hub atomically grants this exact
   -- stable id. Two clients may touch it in one network window; only the first
