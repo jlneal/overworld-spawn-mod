@@ -18,6 +18,7 @@ local modules = {
   voxel_adapter = { new = function() return {} end }, debug_log = {},
   spawn_fx = {}, surface = { WATER = "WATER" }, water_spawn = {},
   safari_compat = {}, grass = {},
+  palette_watch = { new = function() return {} end },
 }
 local V = { require = function(name) return assert(modules[name], name) end }
 local BehaviorTick = assert(loadfile("lib/behavior_tick.lua"))(V)

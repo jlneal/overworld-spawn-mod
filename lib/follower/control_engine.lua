@@ -148,6 +148,7 @@ function ControlEngine.new(mod, deps)
   self._pendingSpawnAtPlayer = false
   self._mapExitSnapshot = nil
   self._pendingConnectionHandoff = nil
+  self._remoteTrailerSeq = 0
   self._optCache = {}
   self._eventOff = {}
   self._talkWrapped = false
@@ -1112,6 +1113,74 @@ function ControlEngine:makeTrailer(game, ow, x, y, facing, kind, mon, slot)
   npc._wildsFollowerStep = true
   npc._wildsFollowerStepOwned = true
   return npc
+end
+
+--- Display-only snapshot of the currently visible local Pokémon convoy.
+-- Carries no private or gameplay-bearing party fields.
+function ControlEngine:convoySnapshot(game, ow)
+  game = game or self:_game()
+  ow = ow or (game and game.overworld)
+  local out = {}
+  for _, npc in ipairs((ow and ow.pokepcTrailers) or {}) do
+    local mon = npc and npc.pokepcTrailerKind ~= "trainer" and npc.pokepcMon
+    if mon and mon.species and #out < 6 then
+      local x = npc.moving and npc.targetX or npc.cellX
+      local y = npc.moving and npc.targetY or npc.cellY
+      if x ~= nil and y ~= nil then
+        local occupiedMap = ow and ow.map
+        local localX, localY = x, y
+        if occupiedMap then
+          local resolved, rx, ry = self:_followerMapCell(ow, x, y)
+          if resolved then occupiedMap, localX, localY = resolved, rx, ry end
+        end
+        out[#out + 1] = {
+          species = mon.species, form = mon.form,
+          shiny = isShinyMon(mon) and true or false,
+          map = occupiedMap and occupiedMap.id or nil,
+          x = localX, y = localY, facing = npc.facing or "down",
+          fast = (tonumber(npc.stepFrames) or 16) <= 8,
+          hop = npc.moving == true and npc.hopStep == true,
+        }
+      end
+    end
+  end
+  return out
+end
+
+--- Construct one display-only follower owned and moved by a companion mod.
+function ControlEngine:spawnRemoteFollower(game, spec)
+  local ow = game and game.overworld
+  if not (ow and ow.map and type(spec) == "table" and spec.species) then
+    return nil
+  end
+  self._remoteTrailerSeq = self._remoteTrailerSeq + 1
+  local mon = { species = spec.species, form = spec.form,
+    shiny = spec.shiny == true, hp = 1 }
+  local npc = self:makeTrailer(game, ow, spec.x or 0, spec.y or 0,
+    spec.facing or "down", "mon", mon, 1000 + self._remoteTrailerSeq)
+  if not npc then return nil end
+  npc.pokepcTrailer, npc.wildsFollower = false, false
+  npc.mmoRemoteFollower = true
+  npc.pokepcTalkablePikachu = false
+  npc.passable = true
+  npc._wildsFollowerStepOwned = nil
+  rawset(npc, "update", nil)
+  table.insert(ow.npcs, npc)
+  table.insert(ow.entities, npc)
+  return npc
+end
+
+function ControlEngine:removeRemoteFollower(game, npc)
+  local ow = game and game.overworld
+  if not (ow and npc) then return false end
+  local function removeIdentity(list)
+    for i = #list, 1, -1 do
+      if list[i] == npc then table.remove(list, i) end
+    end
+  end
+  removeIdentity(ow.npcs or {})
+  removeIdentity(ow.entities or {})
+  return true
 end
 
 local function behindOffset(facing, steps)

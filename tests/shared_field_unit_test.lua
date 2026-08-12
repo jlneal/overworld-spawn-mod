@@ -15,6 +15,10 @@ local BSTATE = { IDLE = "IDLE", ALERT = "ALERT", PLAYER_DETECTED = "PLAYER_DETEC
   CHASE_START = "CHASE_START", CHASING = "CHASING", BATTLE_PENDING = "BATTLE_PENDING" }
 local modules = {
   config = { STATE = STATE },
+  luminance_sheet = {
+    pathFor = function(path) return path end,
+    submergedFor = function(path) return path end,
+  },
   surface = { GRASS = "GRASS", WATER = "WATER" },
   movement = { stop = function(entity)
     entity.moving, entity.targetX, entity.targetY = false, nil, nil

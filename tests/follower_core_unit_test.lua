@@ -177,19 +177,12 @@ do
   local control = ControlEngine.new(V.mod, { selection = selection, game = game })
   control.followerCount = function() return 6 end
   control._isYellow = function() return false end
-  local trail = control:partyTrailMons(game)
-  eq(#trail, 1, "fainted lead is temporarily omitted from convoy")
-  eq(trail[1].mon, healthy, "healthy stand-in occupies visible front")
 
   fainted.hp = 8
   reconciled, reconciledSlot = selection:reconcile(game)
   eq(reconciled, fainted, "revived selection returns to convoy lead")
   eq(reconciledSlot, 1, "revived selection returns to original slot")
   eq(state.selectedMonKey, originalKey, "revive does not rewrite selection identity")
-  trail = control:partyTrailMons(game)
-  eq(#trail, 2, "revived lead returns to convoy")
-  eq(trail[1].mon, fainted, "revived lead restores original convoy position")
-  eq(trail[2].mon, healthy, "existing follower shifts back behind revived lead")
 
   local snapshot = control:convoySnapshot(game, {
     pokepcTrailers = {

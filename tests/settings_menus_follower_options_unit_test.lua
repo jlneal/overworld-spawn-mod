@@ -105,6 +105,10 @@ local control = {
   settings = settings,
 }
 function control:followerCount(g) return settings:followerCount(g) end
+function control:setFollowerCount(g, value)
+  settings:setFollowerCount(g, value)
+end
+function control:_game() return game end
 function control:alignSaveFromOptions(g)
   settings:alignSave(g)
   self._optCache = {}
