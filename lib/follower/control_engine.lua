@@ -23,27 +23,6 @@ ControlEngine.__index = ControlEngine
 
 local TRAILER_BASE = 240
 
--- Jam-recovery tuning (see the recovery block in syncTrailers).  A scrambled
--- pack (slot order inverted after a reversal) is re-seeded quickly; non-inverted
--- stalls wait a fraction of a second; a quiet cooldown stops a re-form from
--- oscillating into repeated pops.  All in logic frames.
---
--- The inverted (scrambled) fast path is deliberately NOT instantaneous: during
--- an ordinary reversal the tightly packed 1-cell train briefly folds and its
--- slot-order probe can read as inverted for a frame or two before the swap
--- allowance resolves the crossing.  An 8x/2-frame fast fire turned that
--- momentary fold into a visible teleport-pop (the "slingshot" read on tall
--- True Size sprites).  Since the fold fixes (live-goal swap, feasibility
--- guard, in-flight abort) those momentary folds resolve by walking and never
--- accumulate, the fast path only fires on genuine deadlocks — so it can run
--- quicker: FAST_STEP = 4 re-seeds a scrambled pack after ~4 stalled frames
--- (~0.07s) before the player has walked far enough for the re-seed to read as
--- a big teleport.  Non-inverted stalls (wall-blocked pack) still wait
--- THRESHOLD frames; COOLDOWN keeps a re-form from popping repeatedly.
-local TRAIL_JAM_THRESHOLD = 12
-local TRAIL_JAM_FAST_STEP = 4
-local TRAIL_JAM_COOLDOWN = 40
-
 local DIR_DELTA = {
   right = { 1, 0 }, left = { -1, 0 }, down = { 0, 1 }, up = { 0, -1 },
 }
@@ -107,28 +86,6 @@ local function copySpriteDef(def)
   return out
 end
 
---- Build a SpriteRenderer def carrying True Size geometry (frameWidth /
--- frameHeight / anchorX / anchorY) so follower sprites render at the
--- effective species size (HGSS style → True Size).  Geometry travels from
--- the resolver; extras are merged on top.
-local function spriteDefWithGeometry(resolved, extras)
-  local def = {
-    id = resolved.id or "SPRITE_WILDS_FOLLOWER_MON",
-    image = resolved.image,
-    frames = resolved.frames or 6,
-    walker = resolved.walker ~= false,
-    trueColor = resolved.trueColor ~= false,
-    frameWidth = resolved.frameWidth,
-    frameHeight = resolved.frameHeight,
-    anchorX = resolved.anchorX,
-    anchorY = resolved.anchorY,
-  }
-  if type(extras) == "table" then
-    for k, v in pairs(extras) do def[k] = v end
-  end
-  return def
-end
-
 --- Construct a control engine instance.
 -- @param mod Wilds mod handle
 -- @param deps table optional: spriteService, settings, selection, render, game
@@ -145,7 +102,8 @@ function ControlEngine.new(mod, deps)
   self._installed = false
   self._restoreState = nil
   self._pendingMapTrailerSync = false
-  self._pendingSpawnAtPlayer = false
+  self._pendingFreshMapEntry = false
+  self._pendingImmediateMapEntry = false
   self._mapExitSnapshot = nil
   self._pendingConnectionHandoff = nil
   self._remoteTrailerSeq = 0
@@ -219,6 +177,13 @@ function ControlEngine:onOptionsChanged(payload)
   end
 
   local game = (payload and payload.game) or self:_game()
+  if payload and payload.key == "follower_stacking" then
+    -- This is a routing-policy change, not a convoy-composition change.
+    -- Re-evaluate in place so switching modes never makes the train blink.
+    local ow = game and game.overworld
+    if ow then pcall(function() self:syncTrailers(game, ow, { catchUp = true }) end) end
+    return
+  end
   if game then
     -- Mirror mod.options → game.save, then rebuild active trailers.
     pcall(function() self:alignSaveFromOptions(game) end)
@@ -258,6 +223,10 @@ function ControlEngine:followerCount(game)
     end
   end
   return 1
+end
+
+function ControlEngine:followerStackingAllowed()
+  return tostring(self:_opt("follower_stacking", "disallow")):lower() == "allow"
 end
 
 --- Programmatic API: write through Settings (options + save mirror).
@@ -384,11 +353,9 @@ function ControlEngine:getLeaderMon(game)
     if mon then return mon, "box" end
   end
 
-  -- Prefer Wilds selection when available.  needHealthy=true so a
-  -- fainted leader is skipped — reconcile will have already picked a
-  -- healthy substitute without overwriting the selection.
+  -- Prefer Wilds selection when available.
   if self.selection and type(self.selection.getActiveFollowerMon) == "function" then
-    local ok, mon, slot = pcall(self.selection.getActiveFollowerMon, self.selection, game, true)
+    local ok, mon, slot = pcall(self.selection.getActiveFollowerMon, self.selection, game, false)
     if ok and mon then return mon, "party", slot end
   end
 
@@ -589,12 +556,13 @@ function ControlEngine:forceYellowStockPikachuArt(ow, game)
     goalX = npc.goalX,
     goalY = npc.goalY,
   }
-  local ok, sprite = pcall(SpriteRenderer.new, spriteDefWithGeometry(resolved, {
+  local ok, sprite = pcall(SpriteRenderer.new, {
     id = Constants.SPRITE_ID,
+    image = resolved.image,
     frames = resolvedFrames,
     walker = resolvedWalker,
     trueColor = resolvedTrueColor,
-  }), npc.id or Constants.ENTITY_ID)
+  }, npc.id or Constants.ENTITY_ID)
   if ok and sprite then
     npc.sprite = sprite
     npc.spriteId = Constants.SPRITE_ID
@@ -628,119 +596,80 @@ function ControlEngine:_trailAnchor(game, ow, player)
   return player
 end
 
---- True Size: check whether visual trail spacing (followGap) is active.
--- Controlled by the same option toggle as wild sizing.
 function ControlEngine:_visualTrailSpacingActive()
   local ok, VariableSize = pcall(function() return V.require("variable_size") end)
-  if not ok or not VariableSize or not VariableSize.canApplyTrueSize then
-    return false
-  end
-  return VariableSize.canApplyTrueSize(self.mod) == true
+  return ok and VariableSize and VariableSize.canApplyTrueSize
+    and VariableSize.canApplyTrueSize(self.mod) == true or false
 end
 
---- Return a numeric species id for a trail source (mon table, spec, or npc).
 function ControlEngine:_speciesIdForTrailSource(source)
   if not source then return nil end
   if type(source) == "number" then return source end
-  if type(source) == "table" then
-    if source.kind == "trainer" then return nil end
-    local mon = source.mon or source.pokepcMon
-    local species = source._wildsFollowerSpecies
-      or source._pokepcFollowerSpecies
-      or (mon and mon.species)
-      or source.species
-    local dex = source._wildsFollowerDex or source.enhancedDexId
-      or (mon and (mon.dex or mon.speciesId))
-    if type(dex) == "number" then return dex end
-    if type(species) == "string" then
-      local ok, AS = pcall(function() return V.require("animated_sprites") end)
-      if ok and AS and AS.resolveSpeciesId then
-        local resolved = AS.resolveSpeciesId(species, nil, self.mod)
-        if type(resolved) == "number" then return resolved end
-      end
-      return species
+  if type(source) ~= "table" or source.kind == "trainer" then return nil end
+  local mon = source.mon or source.pokepcMon
+  local species = source._wildsFollowerSpecies
+    or source._pokepcFollowerSpecies or (mon and mon.species) or source.species
+  local dex = source._wildsFollowerDex or source.enhancedDexId
+    or (mon and (mon.dex or mon.speciesId))
+  if type(dex) == "number" then return dex end
+  if type(species) == "string" then
+    local ok, AnimatedSprites = pcall(function()
+      return V.require("animated_sprites")
+    end)
+    if ok and AnimatedSprites and AnimatedSprites.resolveSpeciesId then
+      local resolved = AnimatedSprites.resolveSpeciesId(species, nil, self.mod)
+      if type(resolved) == "number" then return resolved end
     end
-    return dex or species
+    return species
   end
-  return nil
+  return dex or species
 end
 
---- Size-aware follower gap for a single mon in the trail convoy.
--- @return integer gap (1 for Classic, >= 1 for True Size)
 function ControlEngine:_followGapForSource(source)
   if not self:_visualTrailSpacingActive() then return 1 end
-  local ok, SpeciesGeometry = pcall(function() return V.require("species_geometry") end)
-  if not ok or not SpeciesGeometry or not SpeciesGeometry.followGap then
-    return 1
-  end
+  local ok, SpeciesGeometry = pcall(function()
+    return V.require("species_geometry")
+  end)
+  if not ok or not SpeciesGeometry or not SpeciesGeometry.followGap then return 1 end
   return SpeciesGeometry.followGap(self:_speciesIdForTrailSource(source), self.mod)
 end
 
---- Record a trail-head position into the per-overworld history ring buffer.
 function ControlEngine:_pushTrailHistory(ow, x, y)
   if not ow then return end
   local history = ow.pokepcTrailHistory
-  if type(history) ~= "table" then
-    history = {}
-    ow.pokepcTrailHistory = history
-  end
+  if type(history) ~= "table" then history = {}; ow.pokepcTrailHistory = history end
   table.insert(history, 1, { x = x, y = y })
-  -- Max convoy ~6 × max gap 3, plus slack for ledge double-steps.
-  while #history > 24 do
-    table.remove(history)
-  end
+  while #history > 24 do table.remove(history) end
 end
 
---- Clear trail history (map change, re-seed, etc.).
 function ControlEngine:_clearTrailHistory(ow)
   if ow then ow.pokepcTrailHistory = {} end
 end
 
---- Assign trailer goals from vacated-cell history using size-aware lag.
--- gap_i = max(gap(previous), gap(current)); lag accumulates through the convoy.
---
--- The cell the trail head currently occupies (the player's cell) is never a
--- valid goal: when the player doubles back over walked ground, that cell
--- sits inside the history buffer and a lag index can land on it — the
--- follower then walks INTO the player, the True Size reversal
--- "slingshot".  Lag skips past any head-cell entries (and the fallback is
--- filtered too), so followers always aim behind the head.
 function ControlEngine:_goalsFromTrailHistory(ow, trailers, fallbackX, fallbackY)
-  local history = (ow and ow.pokepcTrailHistory) or {}
-  local goals = {}
+  local history, goals = (ow and ow.pokepcTrailHistory) or {}, {}
+  local lag, previousGap = 0, 1
   local head = ow and ow.pokepcTrailHead
   local hx, hy = head and head.x, head and head.y
-  local function offHead(c)
-    return c and (hx == nil or c.x ~= hx or c.y ~= hy)
+  local function offHead(cell)
+    return cell and (hx == nil or cell.x ~= hx or cell.y ~= hy)
   end
-  -- One-cell lag: follower i aims at the cell vacated i steps ago — the
-  -- exact classic snake.  Size-based whole-cell gaps made big (True Size)
-  -- sprites spread far behind the player AND let lag goals cross on a
-  -- doubled-back trail: the pack turned around at the trail's end one
-  -- follower at a time, physically swapped order, and then deadlocked —
-  -- the reversal "chain break".  Keeping every follower exactly one cell
-  -- behind the one ahead is order-preserving by construction (the Classic
-  -- snake that never breaks) and keeps the pack tight against the player.
-  for i, npc in ipairs(trailers or {}) do
+  for index, npc in ipairs(trailers or {}) do
+    local gap = self:_followGapForSource(npc)
+    lag = lag + (index == 1 and math.max(1, gap)
+      or math.max(previousGap, gap))
     local cell
     if hx ~= nil then
-      -- Walk forward from the exact lag until an off-head cell is found
-      -- (the lag slot itself can be the head cell on a doubled-back path).
-      for scan = i, #history do
-        if offHead(history[scan]) then
-          cell = history[scan]
-          break
-        end
+      for scan = lag, #history do
+        if offHead(history[scan]) then cell = history[scan]; break end
       end
     else
-      cell = history[i]
+      cell = history[lag]
     end
-    if not cell then
-      local last = history[#history]
-      if last and offHead(last) then cell = last end
-    end
-    goals[i] = cell and { x = cell.x, y = cell.y }
+    if not cell and offHead(history[#history]) then cell = history[#history] end
+    goals[index] = cell and { x = cell.x, y = cell.y }
       or { x = fallbackX, y = fallbackY }
+    previousGap = gap
   end
   return goals
 end
@@ -772,24 +701,6 @@ function ControlEngine:partyTrailMons(game)
   local leader, leadSrc = self:getLeaderMon(game)
   local leadIdx = self:_leaderPartyIndex(game, leader, leadSrc)
   local leadKey = ControlEngine.monIdentityKey(leader)
-  -- Detect when the active leader is a stand-in for a fainted selected
-  -- mon — the substitute only appears at the player's feet, not in the
-  -- trail, so it doesn't look like a duplicate.
-  --
-  -- NOTE: selKey is Selection's monFingerprint (colon-separated
-  -- species:otId:dv:...), NOT ControlEngine.monIdentityKey (pipe-separated
-  -- species|level|nickname|otId|...).  Comparing them directly never
-  -- matches even for the same mon, which always flagged a substitute and
-  -- dropped the leader trailer in Red/Blue (no stock Pikachu renders it).
-  -- Compare the leader's own fingerprint in the selection format instead.
-  local selKey = self.selection and self.selection.state
-    and self.selection.state.selectedMonKey
-  local leadIsSubstitute = false
-  if selKey and leader and self.selection
-     and type(self.selection.monFingerprint) == "function" then
-    local leadFp = self.selection.monFingerprint(leader)
-    leadIsSubstitute = leadFp ~= nil and leadFp ~= selKey
-  end
   local front = self:isPokemonFront(game)
 
   -- Identify if stock Pikachu is active. In Yellow follow mode the stock
@@ -826,7 +737,7 @@ function ControlEngine:partyTrailMons(game)
     return false
   end
 
-  if not front and leader and not leadIsSubstitute then
+  if not front and leader then
     -- The stock NPC (when active) renders the leader and reserves slot 1, so
     -- the leader push is skipped here (skipMon blocks it below); the other
     -- party mons — including Pikachu — trail behind in party order.
@@ -1012,21 +923,6 @@ function ControlEngine:makeTrailer(game, ow, x, y, facing, kind, mon, slot)
   npc.pokepcMon = mon
   npc.passable = true
   npc.facing = facing or "down"
-  -- Draw-order tiebreak: the engine y-sorts entities by py with a
-  -- tie-break that only special-cases pikachuFollower (which trailers
-  -- must NOT set — stock findFollower would remove them), so two
-  -- overlapping trailers (same cell: entry parking, folds, re-seeds)
-  -- get an arbitrary, frame-varying draw order — the flicker on tall
-  -- True Size sprites.  Bias each trailer's py by a sub-pixel slot
-  -- offset: the leader (slot 1) draws on top of the pack, and every
-  -- trailer stays just UNDER the player's own exact py.  py is purely
-  -- presentation for trailers (movement/collision use cellX/cellY), so
-  -- the bias is invisible and only makes the engine's sort deterministic.
-  npc._wildsDrawBias = -slot * 0.001
-  -- NPC.new parked this trailer at (x, y) without the offset — carry the
-  -- bias onto the spawn pose so a fresh stack sorts consistently with its
-  -- biased siblings on the first draw.
-  npc.py = (npc.py or y * 16) + (npc._wildsDrawBias or 0)
   -- NEVER set pikachuFollower on trailers (stock findFollower would remove them).
   npc.pikachuFollower = false
   npc.pokepcTalkablePikachu = (kind ~= "trainer"
@@ -1060,9 +956,14 @@ function ControlEngine:makeTrailer(game, ow, x, y, facing, kind, mon, slot)
       game = game,
     })
     if resolved and resolved.image and SpriteRenderer and SpriteRenderer.new then
-      local ok, sprite = pcall(SpriteRenderer.new, spriteDefWithGeometry(resolved, {
+      local ok, sprite = pcall(SpriteRenderer.new, {
+        id = resolved.id or "SPRITE_WILDS_FOLLOWER_MON",
+        image = resolved.image,
+        frames = resolved.frames or 6,
+        walker = resolved.walker ~= false,
+        trueColor = resolved.trueColor ~= false,
         pokepcShiny = npc.pokepcShiny,
-      }), npc.id)
+      }, npc.id)
       if ok and sprite then npc.sprite = sprite end
     end
     npc._wildsFollowerSpecies = species
@@ -1115,8 +1016,8 @@ function ControlEngine:makeTrailer(game, ow, x, y, facing, kind, mon, slot)
   return npc
 end
 
---- Display-only snapshot of the currently visible local Pokémon convoy.
--- Carries no private or gameplay-bearing party fields.
+--- Return only the presentation data needed to draw the local convoy remotely.
+-- Save identity, stats, moves, nickname, and inventory never cross this seam.
 function ControlEngine:convoySnapshot(game, ow)
   game = game or self:_game()
   ow = ow or (game and game.overworld)
@@ -1134,10 +1035,13 @@ function ControlEngine:convoySnapshot(game, ow)
           if resolved then occupiedMap, localX, localY = resolved, rx, ry end
         end
         out[#out + 1] = {
-          species = mon.species, form = mon.form,
+          species = mon.species,
+          form = mon.form,
           shiny = isShinyMon(mon) and true or false,
           map = occupiedMap and occupiedMap.id or nil,
-          x = localX, y = localY, facing = npc.facing or "down",
+          x = localX,
+          y = localY,
+          facing = npc.facing or "down",
           fast = (tonumber(npc.stepFrames) or 16) <= 8,
           hop = npc.moving == true and npc.hopStep == true,
         }
@@ -1147,19 +1051,23 @@ function ControlEngine:convoySnapshot(game, ow)
   return out
 end
 
---- Construct one display-only follower owned and moved by a companion mod.
+--- Construct one display-only follower owned by a companion mod.
+-- The caller owns movement/removal; Wilds owns sprite resolution.
 function ControlEngine:spawnRemoteFollower(game, spec)
   local ow = game and game.overworld
   if not (ow and ow.map and type(spec) == "table" and spec.species) then
     return nil
   end
   self._remoteTrailerSeq = self._remoteTrailerSeq + 1
-  local mon = { species = spec.species, form = spec.form,
-    shiny = spec.shiny == true, hp = 1 }
+  local mon = {
+    species = spec.species, form = spec.form,
+    shiny = spec.shiny == true, hp = 1,
+  }
   local npc = self:makeTrailer(game, ow, spec.x or 0, spec.y or 0,
     spec.facing or "down", "mon", mon, 1000 + self._remoteTrailerSeq)
   if not npc then return nil end
-  npc.pokepcTrailer, npc.wildsFollower = false, false
+  npc.pokepcTrailer = false
+  npc.wildsFollower = false
   npc.mmoRemoteFollower = true
   npc.pokepcTalkablePikachu = false
   npc.passable = true
@@ -1173,13 +1081,12 @@ end
 function ControlEngine:removeRemoteFollower(game, npc)
   local ow = game and game.overworld
   if not (ow and npc) then return false end
-  local function removeIdentity(list)
-    for i = #list, 1, -1 do
-      if list[i] == npc then table.remove(list, i) end
-    end
+  for i = #(ow.npcs or {}), 1, -1 do
+    if ow.npcs[i] == npc then table.remove(ow.npcs, i) end
   end
-  removeIdentity(ow.npcs or {})
-  removeIdentity(ow.entities or {})
+  for i = #(ow.entities or {}), 1, -1 do
+    if ow.entities[i] == npc then table.remove(ow.entities, i) end
+  end
   return true
 end
 
@@ -1326,6 +1233,12 @@ local function addIdentity(list, value)
   list[#list + 1] = value
 end
 
+local function removeIdentity(list, value)
+  for i = #(list or {}), 1, -1 do
+    if list[i] == value then table.remove(list, i) end
+  end
+end
+
 local function translateTrailer(npc, dx, dy)
   npc.cellX, npc.cellY = (npc.cellX or 0) + dx, (npc.cellY or 0) + dy
   npc.px, npc.py = (npc.px or (npc.cellX - dx) * 16) + dx * 16,
@@ -1382,13 +1295,28 @@ function ControlEngine:_queueMapEntry(game, ow, ev)
   local snapshot = self._mapExitSnapshot
   self._mapExitSnapshot = nil
   self._pendingConnectionHandoff = nil
+  self._pendingFreshMapEntry = false
+  self._pendingImmediateMapEntry = false
   if ow then ow._wildsFollowerSeamActive = nil end
-  if not (snapshot and ev and ev.via == "connection") then return false end
+  -- Loading a save is not a doorway transition: there is no prior room from
+  -- which followers should emerge. Materialize the convoy in valid trailing
+  -- cells on the first world update instead of leaving it door-queued until
+  -- the trainer begins walking.
+  if ev and ev.via == "boot" then
+    self._pendingImmediateMapEntry = true
+    return false
+  end
+  if not (snapshot and ev and ev.via == "connection") then
+    self._pendingFreshMapEntry = true
+    return false
+  end
   if snapshot.toMapId and ev.mapId and snapshot.toMapId ~= ev.mapId then
+    self._pendingFreshMapEntry = true
     return false
   end
   if not (self:_isOutsideMap(game, snapshot.map)
           and self:_isOutsideMap(game, (ev and ev.map) or (ow and ow.map))) then
+    self._pendingFreshMapEntry = true
     return false
   end
   self._pendingConnectionHandoff = snapshot
@@ -1424,10 +1352,6 @@ function ControlEngine:_applyConnectionHandoff(ow)
   ow._wildsFollowerSeamActive = true
   self._pendingMapTrailerSync = false
   self._pendingSpawnAtPlayer = false
-  -- Suppress catch-up during the connection drain so the trail drains at
-  -- normal cadence — one follower per goal shift — instead of overlapping
-  -- and slingshotting ahead.
-  ow._wildsEntryCooldown = #snapshot.trailers + 2
   return true
 end
 
@@ -1488,12 +1412,127 @@ end
 
 local function placeTrailerAt(npc, x, y, facing)
   npc.cellX, npc.cellY = x, y
-  npc.px, npc.py = x * 16, y * 16 + (npc._wildsDrawBias or 0)
+  npc.px, npc.py = x * 16, y * 16
   npc.targetX, npc.targetY = nil, nil
   npc.moving = false
   npc.progress = 0
   npc.hopStep = nil
+  npc._wildsLastStepFromX, npc._wildsLastStepFromY = nil, nil
+  npc._wildsLastStepToX, npc._wildsLastStepToY = nil, nil
+  npc._wildsLastStepGoalX, npc._wildsLastStepGoalY = nil, nil
+  npc._wildsAssignedGoalX, npc._wildsAssignedGoalY = nil, nil
+  npc._wildsReverseStreak = 0
+  npc._wildsRouteGoalX, npc._wildsRouteGoalY = nil, nil
+  npc._wildsRouteVisited = nil
   if facing then npc.facing = facing end
+end
+
+local function routeRevisitBlocked(npc, cx, cy, gx, gy, nx, ny)
+  if npc._wildsRouteGoalX ~= gx or npc._wildsRouteGoalY ~= gy then
+    return false
+  end
+  local visited = npc._wildsRouteVisited
+  if not (visited and visited[tostring(nx) .. "," .. tostring(ny)]) then
+    return false
+  end
+  -- A single direct correction remains useful when a reservation changes
+  -- just after a follower sidesteps. Longer loops (A-B-C-...-A) are never a
+  -- route to a stable goal: they mean the visible slot is still logically
+  -- reserved, so wait for the ownership change instead of orbiting it.
+  local immediateReverse = npc._wildsLastStepToX == cx
+    and npc._wildsLastStepToY == cy
+    and npc._wildsLastStepFromX == nx
+    and npc._wildsLastStepFromY == ny
+    and npc._wildsLastStepGoalX == gx
+    and npc._wildsLastStepGoalY == gy
+  return not (immediateReverse and (npc._wildsReverseStreak or 0) < 1)
+end
+
+--- Find the first walk or ledge-hop step on a bounded shortest path to goal.
+-- The greedy picker below is excellent for compact trains, but a follower
+-- separated by ledges may need to move sideways or briefly away from its goal
+-- to route around trees. Treating a hop as a graph edge is important: merely
+-- choosing the only available hop can bounce a follower forever between the
+-- two sides of a ledge when the landing is an enclosed pocket.
+function ControlEngine:_routeTrailerStep(game, ow, npc, gx, gy, surface, role,
+                                          cellFree)
+  local sx, sy = npc.cellX or 0, npc.cellY or 0
+  if sx == gx and sy == gy then return nil end
+  local function reversesStableGoal(nx, ny)
+    return (npc._wildsReverseStreak or 0) >= 1
+      and npc._wildsLastStepToX == sx and npc._wildsLastStepToY == sy
+      and npc._wildsLastStepGoalX == gx and npc._wildsLastStepGoalY == gy
+      and npc._wildsLastStepFromX == nx and npc._wildsLastStepFromY == ny
+  end
+  local function revisitsStableRoute(nx, ny)
+    return routeRevisitBlocked(npc, sx, sy, gx, gy, nx, ny)
+  end
+  local deltas = {
+    up = { 0, -1 }, down = { 0, 1 }, left = { -1, 0 }, right = { 1, 0 },
+  }
+  local Collision = tryRequire("src.world.Collision")
+  local queue = { { x = sx, y = sy, first = nil } }
+  local seen = { [tostring(sx) .. "," .. tostring(sy)] = true }
+  local head, visited = 1, 0
+
+  while head <= #queue and visited < 128 do
+    local node = queue[head]
+    head, visited = head + 1, visited + 1
+    local actions = {}
+    for _, dir in ipairs({ "up", "down", "left", "right" }) do
+      local delta = deltas[dir]
+      actions[#actions + 1] = {
+        dir = dir, x = node.x + delta[1], y = node.y + delta[2],
+        hop = false,
+      }
+      if surface ~= "water" and Collision and Collision.DELTA
+         and Collision.DELTA[dir]
+         and self:ledgeStep(game, ow, node.x, node.y, dir) then
+        actions[#actions + 1] = {
+          dir = dir,
+          x = node.x + delta[1] * 2,
+          y = node.y + delta[2] * 2,
+          hop = true,
+        }
+      end
+    end
+    table.sort(actions, function(a, b)
+      local ad = math.abs(gx - a.x) + math.abs(gy - a.y)
+      local bd = math.abs(gx - b.x) + math.abs(gy - b.y)
+      if ad ~= bd then return ad < bd end
+      if (a.dir == npc.facing) ~= (b.dir == npc.facing) then
+        return a.dir == npc.facing
+      end
+      if a.hop ~= b.hop then return a.hop end
+      return a.dir < b.dir
+    end)
+    for _, action in ipairs(actions) do
+      local nx, ny = action.x, action.y
+      local key = tostring(nx) .. "," .. tostring(ny)
+      if not seen[key]
+         and (node.first ~= nil
+              or (not reversesStableGoal(nx, ny)
+                  and not revisitsStableRoute(nx, ny)))
+         and (not cellFree or cellFree(nx, ny, npc))
+         and self:isFollowerCellAllowed(game, ow, npc, nx, ny, {
+           surface = surface, role = role,
+         }) then
+        local first = node.first or {
+          dir = action.dir, x = nx, y = ny, hop = action.hop,
+        }
+        if nx == gx and ny == gy then
+          return {
+            dir = first.dir,
+            x = first.x, y = first.y, hop = first.hop or nil,
+            dist = math.abs(gx - first.x) + math.abs(gy - first.y),
+          }
+        end
+        seen[key] = true
+        queue[#queue + 1] = { x = nx, y = ny, first = first }
+      end
+    end
+  end
+  return nil
 end
 
 --- Pick the next adjacent cell for a trailer moving toward (gx, gy).
@@ -1505,8 +1544,19 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
                                         cellFree)
   local cx, cy = npc.cellX or 0, npc.cellY or 0
   local dx, dy = gx - cx, gy - cy
+  local function reversesStableGoal(sx, sy)
+    return (npc._wildsReverseStreak or 0) >= 1
+      and npc._wildsLastStepToX == cx and npc._wildsLastStepToY == cy
+      and npc._wildsLastStepGoalX == gx and npc._wildsLastStepGoalY == gy
+      and npc._wildsLastStepFromX == sx and npc._wildsLastStepFromY == sy
+  end
+  local function revisitsStableRoute(sx, sy)
+    return routeRevisitBlocked(npc, cx, cy, gx, gy, sx, sy)
+  end
   local function allowed(sx, sy)
-    return (not cellFree or cellFree(sx, sy, npc))
+    return not reversesStableGoal(sx, sy)
+      and not revisitsStableRoute(sx, sy)
+      and (not cellFree or cellFree(sx, sy, npc))
       and self:isFollowerCellAllowed(game, ow, npc, sx, sy, {
       surface = surface, role = role,
     })
@@ -1545,7 +1595,9 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
          and Collision and Collision.DELTA and Collision.DELTA[dir] then
         local delta = Collision.DELTA[dir]
         local hx, hy = cx + delta[1] * 2, cy + delta[2] * 2
-        if (not cellFree or cellFree(hx, hy, npc))
+        if not reversesStableGoal(hx, hy)
+           and not revisitsStableRoute(hx, hy)
+           and (not cellFree or cellFree(hx, hy, npc))
            and self:isFollowerCellAllowed(game, ow, npc, hx, hy, {
           surface = surface, role = role,
         }) then
@@ -1586,10 +1638,31 @@ function ControlEngine:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
   -- side/back steps that move AWAY from the goal; the hop is the correct
   -- path forward.
   local pool = (bestHop < bestWalkable) and hops or walkable
-  if #pool == 0 then
-    pool = (pool == hops) and walkable or hops
+  -- During seam settlement, a reserved primary step is normally the preceding
+  -- follower's slot. Wait for it to drain instead of routing around the train
+  -- and changing its physical order. Outside a seam, detours also untangle a
+  -- compacted train; terrain-blocked paths may always detour.
+  local primaryX, primaryY = cx, cy
+  if math.abs(dx) >= math.abs(dy) and dx ~= 0 then
+    primaryX = cx + (dx > 0 and 1 or -1)
+  elseif dy ~= 0 then
+    primaryY = cy + (dy > 0 and 1 or -1)
   end
-  if #pool == 0 then return nil end
+  local routeReservationClear = not cellFree
+    or cellFree(primaryX, primaryY, npc)
+  if not ow._wildsFollowerSeamActive or routeReservationClear then
+    local routed = self:_routeTrailerStep(
+      game, ow, npc, gx, gy, surface, role, cellFree)
+    if routed then return routed end
+  end
+  -- The route search could not prove that a ledge landing reaches the goal,
+  -- so never fall back to an isolated hop. Ordinary steps retain the legacy
+  -- fallback needed while convoy reservations drain; the stable-goal reverse
+  -- guard above prevents that fallback from pacing over the same edge.
+  pool = walkable
+  if #pool == 0 then
+    return nil
+  end
 
   table.sort(pool, function(a, b)
     if a.dist ~= b.dist then return a.dist < b.dist end
@@ -1631,13 +1704,30 @@ function ControlEngine.advanceTrailerStep(npc, _map, _entities, diag)
   local t = npc.progress / frames
   if t > 1 then t = 1 end
   npc.px = (fromX + (toX - fromX) * t) * 16
-  -- Draw-order tiebreak rides on py every frame — mid-step fold swaps
-  -- cross at equal pixel y, and without the bias that transient tie
-  -- flickers exactly like a standing stack.
-  npc.py = (fromY + (toY - fromY) * t) * 16 + (npc._wildsDrawBias or 0)
+  npc.py = (fromY + (toY - fromY) * t) * 16
   if npc.progress >= frames then
+    local reversedPrevious = npc._wildsLastStepToX == fromX
+      and npc._wildsLastStepToY == fromY
+      and npc._wildsLastStepFromX == toX
+      and npc._wildsLastStepFromY == toY
+      and npc._wildsLastStepGoalX == npc._wildsAssignedGoalX
+      and npc._wildsLastStepGoalY == npc._wildsAssignedGoalY
+    if reversedPrevious then
+      npc._wildsReverseStreak = (npc._wildsReverseStreak or 0) + 1
+    else
+      npc._wildsReverseStreak = 0
+    end
+    npc._wildsLastStepFromX, npc._wildsLastStepFromY = fromX, fromY
+    npc._wildsLastStepToX, npc._wildsLastStepToY = toX, toY
+    npc._wildsLastStepGoalX = npc._wildsAssignedGoalX
+    npc._wildsLastStepGoalY = npc._wildsAssignedGoalY
+    if npc._wildsRouteGoalX == npc._wildsAssignedGoalX
+       and npc._wildsRouteGoalY == npc._wildsAssignedGoalY then
+      npc._wildsRouteVisited = npc._wildsRouteVisited or {}
+      npc._wildsRouteVisited[tostring(toX) .. "," .. tostring(toY)] = true
+    end
     npc.cellX, npc.cellY = toX, toY
-    npc.px, npc.py = toX * 16, toY * 16 + (npc._wildsDrawBias or 0)
+    npc.px, npc.py = toX * 16, toY * 16
     npc.targetX, npc.targetY = nil, nil
     npc.moving = false
     npc.progress = 0
@@ -1721,38 +1811,16 @@ function ControlEngine:_seedTrailBehind(ow, anchor, facing, n, game, role)
     end
     return goals
   end
-  -- Dedupe the trail into distinct, in-order cells.  On a doubled-back path
-  -- (reversal / zigzag) the same physical cell can appear at several lags,
-  -- so the trail table can alias two followers onto one cell; re-seeding
-  -- them stacked re-creates the jam instantly (reform #2) instead of
-  -- fixing it.  Claim each cell once so the pack lands spread out in trail
-  -- order; stragglers fall back to walkable cells behind the anchor.
-  local distinct = {}
-  local claimed = {}
-  for _, t in ipairs(trail) do
-    if t and not claimed[t.x .. "," .. t.y]
-       and self:isFollowerCellAllowed(game, ow, nil, t.x, t.y, {
-         surface = surface, role = role,
-       }) then
-      claimed[t.x .. "," .. t.y] = true
-      distinct[#distinct + 1] = t
-    end
-  end
-  local occupied = {}
   for i = 1, n do
-    local t = distinct[i]
-    if t then
+    local t = trail[i]
+    if t and self:isFollowerCellAllowed(game, ow, nil, t.x, t.y, {
+      surface = surface, role = role,
+    }) then
       goals[i] = { x = t.x, y = t.y }
-      occupied[t.x .. "," .. t.y] = true
     else
-      -- Off the trail (short trail / collapsed tail / all distinct cells
-      -- exhausted): park the trailer at a walkable cell BEHIND the anchor
-      -- (distinct from every other re-seeded trailer), falling back to the
-      -- anchor's own cell only when nothing behind is available.  It walks
-      -- out as the trail re-opens.
-      local bx, by = self:_walkableBehind(ow, px, py, facing, i, nil, game, role, occupied)
-      occupied[bx .. "," .. by] = true
-      goals[i] = { x = bx, y = by }
+      -- Off the trail (short trail / collapsed tail): park on the anchor's
+      -- cell.  The trailer walks out as the trail re-opens.
+      goals[i] = { x = px, y = py }
     end
   end
   return goals
@@ -1816,11 +1884,13 @@ local function trailersAliveInWorld(ow, trailers)
   if not trailers or #trailers == 0 then return true end
   local ents = ow.entities or {}
   for _, t in ipairs(trailers) do
-    local found = false
-    for _, e in ipairs(ents) do
-      if e == t then found = true; break end
+    if not t._wildsDoorQueued then
+      local found = false
+      for _, e in ipairs(ents) do
+        if e == t then found = true; break end
+      end
+      if not found then return false end
     end
-    if not found then return false end
   end
   return true
 end
@@ -1831,60 +1901,128 @@ local function compositionDirty(trailers, want)
     local t = trailers[i]
     if not t or t.pokepcTrailerKind ~= spec.kind then return true end
     if spec.kind == "mon" then
-      local sp = spec.mon and spec.mon.species
-      local cur = t.pokepcMon and t.pokepcMon.species
-      if sp ~= cur then return true end
+      -- Party slots can replace one individual with another of the same
+      -- species. Match the party object, not merely its display species.
+      if t.pokepcMon ~= spec.mon then return true end
     end
   end
   return false
 end
 
---- True when `owner` (a stationary trailer occupying the cell `npc` wants to
--- step into) is itself trying to move to `npc`'s current cell — a mutual
--- cell exchange.  A doubled-back path (reversal) re-spaces the pack at the
--- fold: adjacent followers' goals can point at each other's cells, and with
--- strict reservations NEITHER may move first (each is blocked by the other's
--- occupied cell) — the pack deadlocks scrambled instead of re-forming
--- behind the player.  Allowing the mutual exchange breaks the circular wait:
--- the two followers shuffle past each other and the pack un-jams.
-local function trailerSwapIntended(npc, owner, trailers, goals, ow)
-  if owner == nil or owner == npc then return false end
-  if not (owner.pokepcTrailer == true) then return false end
-  if owner.moving then return false end
-  local ox, oy = owner.cellX, owner.cellY
-  local nx, ny = npc.cellX, npc.cellY
-  if ox == nil or oy == nil or nx == nil or ny == nil then return false end
-  if ox == nx and oy == ny then return false end
-  -- Live goal FIRST: _wildsGoalX/Y goes stale the moment a follower lands
-  -- (it holds the goal the follower STARTED a step toward, which after
-  -- landing equals the follower's own cell).  A fold-time swap must read
-  -- the CURRENT goal from the goals table, or adjacent followers crossing
-  -- at a reversal never register as an exchange, the pack deadlocks, and
-  -- the jam-recovery resolves it by teleporting (the True Size
-  -- "slingshot" pop).
-  local ogx, ogy = nil, nil
-  for idx, tr in ipairs(trailers or {}) do
-    if tr == owner then
-      local g = goals and goals[idx]
-      if g then ogx, ogy = g.x, g.y end
-      break
+--- Make pokepcTrailers the sole ownership record for local convoy entities.
+-- Battle/map restoration may reinsert an older trailer into the world lists
+-- after the live convoy has already been reconciled. Remove those stale
+-- objects, collapse duplicate list entries, and keep door-queued followers
+-- intentionally absent until their trail slot opens.
+function ControlEngine:_normalizeTrailerMembership(ow, trailers)
+  trailers = trailers or (ow and ow.pokepcTrailers) or {}
+  if not ow then return 0 end
+  local owned = {}
+  for _, npc in ipairs(trailers) do owned[npc] = true end
+
+  local removed = 0
+  local function normalize(list)
+    local out, seen = {}, {}
+    for _, entity in ipairs(list or {}) do
+      if entity and entity.pokepcTrailer then
+        if owned[entity] and not entity._wildsDoorQueued and not seen[entity] then
+          out[#out + 1] = entity
+          seen[entity] = true
+        else
+          removed = removed + 1
+        end
+      else
+        out[#out + 1] = entity
+      end
+    end
+    -- Recover an owned follower dropped from one list by an engine restore.
+    for _, npc in ipairs(trailers) do
+      if not npc._wildsDoorQueued and not seen[npc] then
+        out[#out + 1] = npc
+        seen[npc] = true
+      end
+    end
+    return out
+  end
+
+  ow.npcs = normalize(ow.npcs)
+  ow.entities = normalize(ow.entities)
+  if removed > 0 then
+    self.diag.orphanMembershipPurges =
+      (self.diag.orphanMembershipPurges or 0) + removed
+  end
+  return removed
+end
+
+local function trailerMatches(t, spec)
+  if not t or t.pokepcTrailerKind ~= spec.kind then return false end
+  if spec.kind == "mon" then return t.pokepcMon == spec.mon end
+  return true
+end
+
+--- Reconcile a party change without rebuilding followers that still exist.
+-- New followers wait invisibly at the trainer until their trail slot opens;
+-- removed followers are detached from both world lists.
+function ControlEngine:_reconcileTrailers(game, ow, trailers, want, anchor, facing)
+  local oldGoals = ow.pokepcTrailCells or {}
+  local used, nextTrailers, nextGoals = {}, {}, {}
+  local seeded = #trailers == 0
+    and self:_seedTrailBehind(ow, anchor, facing, #want, game, "party_trailer")
+    or nil
+
+  for slot, spec in ipairs(want) do
+    local npc, oldIndex
+    for i, candidate in ipairs(trailers) do
+      if not used[i] and trailerMatches(candidate, spec) then
+        npc, oldIndex, used[i] = candidate, i, true
+        break
+      end
+    end
+
+    if not npc then
+      local cell = seeded and seeded[slot]
+        or { x = anchor.cellX or 0, y = anchor.cellY or 0 }
+      local okNpc, made = pcall(function()
+        return self:makeTrailer(game, ow, cell.x, cell.y, facing,
+                                spec.kind, spec.mon, slot)
+      end)
+      if okNpc then npc = made end
+      if not npc then
+        logWarn(self.mod, "trailer spawn failed slot %s", tostring(slot))
+      else
+        placeTrailerAt(npc, cell.x, cell.y, facing)
+        if seeded then
+          npc._wildsDoorQueued = nil
+        else
+          npc._wildsDoorQueued = true
+        end
+      end
+    end
+
+    if npc then
+      npc.pokepcTrailerId = spec.kind .. ":" .. tostring(slot)
+      if spec.kind == "mon" then npc.pokepcMon = spec.mon end
+      nextTrailers[#nextTrailers + 1] = npc
+      local oldGoal = oldIndex and oldGoals[oldIndex]
+      nextGoals[#nextGoals + 1] = oldGoal
+        and { x = oldGoal.x, y = oldGoal.y }
+        or { x = npc.cellX, y = npc.cellY }
+      if not npc._wildsDoorQueued then
+        addIdentity(ow.npcs, npc)
+        addIdentity(ow.entities, npc)
+      end
     end
   end
-  if ogx == nil then
-    ogx, ogy = owner._wildsGoalX, owner._wildsGoalY
+
+  for i, npc in ipairs(trailers) do
+    if not used[i] then
+      removeIdentity(ow.npcs, npc)
+      removeIdentity(ow.entities, npc)
+    end
   end
-  -- Feasibility: the exchange only works if the occupant can actually step
-  -- to the stepper's cell THIS frame.  A goal on the head cell or the
-  -- player's current cell is unreachable (the player still stands there),
-  -- so treating it as an intended swap lets the stepper walk into an
-  -- occupant that cannot move — overlap (the True Size "slingshot").
-  if ogx ~= nil then
-    local head = ow and ow.pokepcTrailHead
-    if head and ogx == head.x and ogy == head.y then return false end
-    local p = ow and ow.player
-    if p and ogx == p.cellX and ogy == p.cellY then return false end
-  end
-  return ogx == nx and ogy == ny
+  ow.pokepcTrailers = nextTrailers
+  ow.pokepcTrailCells = nextGoals
+  return nextTrailers
 end
 
 function ControlEngine:syncTrailers(game, ow, opts)
@@ -1989,42 +2127,17 @@ function ControlEngine:syncTrailers(game, ow, opts)
   end
 
   if dirty then
-    -- When count is unchanged and trailers already exist (only species
-    -- shifted, e.g. revive or party menu reorder), swap mon references
-    -- in-place so positions are preserved.
-    if #trailers > 0 and #trailers == #want then
-      for i, spec in ipairs(want) do
-        local npc = trailers[i]
-        if npc and spec.kind == "mon" and npc.pokepcMon ~= spec.mon then
-          npc.pokepcMon = spec.mon
-          -- Species art re-resolves on the next render pass via the
-          -- existing sprite def (same image path, different species).
-          -- Do NOT set npc.sprite = nil — that can crash renderers
-          -- that dereference sprite without nil-checking.
-        end
-      end
-      -- Refresh sprites so each trailer shows its new mon's art.
-      self:_refreshTrailerMonSprites(game, ow)
-      -- Force water sprite refresh if applicable.
-      if self:_trailSurface(ow, game) == "water" then
-        ow._lastTrailSurface = nil
-      end
-      self._lastSyncedCount = wantN
-      self.diag.lastSeed = "species_swap"
-    -- Count changed mid-play (not a map entry): preserve existing trailer
-    -- positions.  When count decreased (faint), trim excess from tail and
-    -- update mon refs.  When count increased (heal, party change), add new
-    -- trailers at the anchor.  On map entry (spawnAtPlayer or fresh map),
-    -- do a full destroy+re-seed via the normal path.
-    elseif mapEnter or opts.spawnAtPlayer then
-    -- Full re-seed for map entries: the old positions are from a different map.
-    self:removeTrailers(ow)
-    trailers = {}
+    ow._wildsFollowerPhysicalMode = nil
+    ow._wildsFollowerCrossing = nil
+    ow._wildsFollowerPhysicalOrder = nil
+    trailers = self:_reconcileTrailers(game, ow, trailers, want, anchor, facing)
+    ow.pokepcTrailHead = { x = anchor.cellX, y = anchor.cellY }
+    self._lastSyncedCount = wantN
+  elseif mapEnter and #trailers > 0 then
     if opts.spawnAtPlayer then
       self.diag.lastSeed = "parked_at_player"
       self.diag.entryParks = (self.diag.entryParks or 0) + 1
-      self:_clearTrailHistory(ow)
-    elseif self:_seedTrailIsDistinct(ow, anchor, #want) then
+    elseif self:_seedTrailIsDistinct(ow, anchor, #trailers) then
       self.diag.lastSeed = "trail_reform"
       self.diag.trailReforms = (self.diag.trailReforms or 0) + 1
     elseif self:_trailSurface(ow, game) == "water" then
@@ -2035,145 +2148,46 @@ function ControlEngine:syncTrailers(game, ow, opts)
       self.diag.entryParks = (self.diag.entryParks or 0) + 1
     end
     local goals = opts.spawnAtPlayer
-      and self:_seedTrailAtPlayer(ow, anchor, #want)
-      or self:_seedTrailBehind(ow, anchor, facing, #want, game, surface)
-    for i, spec in ipairs(want) do
-      local role = (spec.kind == "trainer") and "trainer_trailer" or "party_trailer"
-      local cell = goals[i]
-      if not cell or not self:isFollowerCellAllowed(game, ow, nil, cell.x, cell.y, {
+      and self:_seedTrailAtPlayer(ow, anchor, #trailers)
+      or self:_seedTrailBehind(ow, anchor, facing, #trailers, game, surface)
+    for i, npc in ipairs(trailers) do
+      local role = npc.wildsFollowerRole or "party_trailer"
+      local g = goals[i]
+      if not g or not self:isFollowerCellAllowed(game, ow, npc, g.x, g.y, {
         surface = surface, role = role,
       }) then
-        cell = { x = anchor.cellX or 0, y = anchor.cellY or 0 }
+        -- Trail cell invalid: park on the anchor instead of re-picking
+        -- behind its facing (door-facing points into the building).
+        g = { x = anchor.cellX or 0, y = anchor.cellY or 0 }
+        goals[i] = g
       end
-      local bx, by = cell.x, cell.y
-      local okNpc, npc = pcall(function()
-        return self:makeTrailer(game, ow, bx, by, facing, spec.kind, spec.mon, i)
-      end)
-      if not okNpc or not npc then
-        logWarn(self.mod, "trailer spawn failed slot %s: %s", tostring(i), tostring(npc))
-      else
-        placeTrailerAt(npc, bx, by, facing)
-        table.insert(ow.npcs, npc)
-        table.insert(ow.entities, npc)
-        local slot = #trailers + 1
-        trailers[slot] = npc
-        goals[slot] = { x = bx, y = by }
+      placeTrailerAt(npc, g.x, g.y, facing)
+      if want[i] and want[i].kind == "mon" then
+        npc.pokepcMon = want[i].mon
       end
     end
-    ow.pokepcTrailers = trailers
     ow.pokepcTrailCells = goals
-    ow.pokepcTrailHead = {
-      x = anchor.targetX or anchor.cellX,
-      y = anchor.targetY or anchor.cellY,
-    }
-    self._lastSyncedCount = wantN
-    if opts.spawnAtPlayer then
-      ow._wildsEntryCooldown = #trailers + 2
+    ow.pokepcTrailHead = { x = anchor.cellX, y = anchor.cellY }
+  end
+
+  -- Hard transitions use a new coordinate space. Queue the convoy invisibly
+  -- at the arrival cell, then release one follower per vacated trail slot.
+  -- game.ready/save initialization does not set freshEntry, so followers are
+  -- placed immediately behind the trainer when a save first opens.
+  if opts.freshEntry and #trailers > 0 then
+    ow._wildsFollowerPhysicalMode = nil
+    ow._wildsFollowerCrossing = nil
+    ow._wildsFollowerPhysicalOrder = nil
+    local goals = {}
+    for i, npc in ipairs(trailers) do
+      placeTrailerAt(npc, anchor.cellX, anchor.cellY, facing)
+      npc._wildsDoorQueued = true
+      removeIdentity(ow.npcs, npc)
+      removeIdentity(ow.entities, npc)
+      goals[i] = { x = anchor.cellX, y = anchor.cellY }
     end
-    else
-    -- Mid-play count change (faint, heal, party menu) or initial sync
-    -- without mapEnter (Red/Blue boot).
-    local oldN = 0
-    for _ in ipairs(trailers) do oldN = oldN + 1 end
-    if oldN > 0 then
-      -- Build a clean list of kept trailers (trim tail if count decreased).
-      local keepN = math.min(oldN, #want)
-      local kept = {}
-      local keptGoals = {}
-      for i = 1, keepN do
-        local npc = trailers[i]
-        local spec = want[i]
-        if npc and spec then
-          npc.pokepcMon = spec.mon
-          npc.pokepcTrailerKind = spec.kind
-          npc.wildsFollowerRole = (spec.kind == "trainer") and "trainer_trailer" or "party_trailer"
-          kept[i] = npc
-          local cell = ow.pokepcTrailCells and ow.pokepcTrailCells[i]
-          keptGoals[i] = cell or { x = npc.cellX or anchor.cellX or 0, y = npc.cellY or anchor.cellY or 0 }
-        end
-      end
-      -- Remove excess trailers from world lists (trimmed tail).
-      for i = keepN + 1, oldN do
-        local old = trailers[i]
-        if old then
-          local keepEnt, keepNpc = {}, {}
-          for _, e in ipairs(ow.entities or {}) do
-            if e ~= old then keepEnt[#keepEnt + 1] = e end
-          end
-          for _, n in ipairs(ow.npcs or {}) do
-            if n ~= old then keepNpc[#keepNpc + 1] = n end
-          end
-          ow.entities, ow.npcs = keepEnt, keepNpc
-        end
-      end
-      -- Add new trailers at anchor (count increased).
-      for i = oldN + 1, #want do
-        local spec = want[i]
-        local role = (spec.kind == "trainer") and "trainer_trailer" or "party_trailer"
-        local bx = anchor.cellX or 0
-        local by = anchor.cellY or 0
-        local okNpc, npc = pcall(function()
-          return self:makeTrailer(game, ow, bx, by, facing, spec.kind, spec.mon, i)
-        end)
-        if okNpc and npc then
-          placeTrailerAt(npc, bx, by, facing)
-          table.insert(ow.npcs, npc)
-          table.insert(ow.entities, npc)
-          kept[i] = npc
-          keptGoals[i] = { x = bx, y = by }
-        end
-      end
-      ow.pokepcTrailers = kept
-      ow.pokepcTrailCells = keptGoals
-      -- Refresh sprites so each trailer shows its new mon's art.
-      self:_refreshTrailerMonSprites(game, ow)
-      -- Force water sprite refresh if applicable.
-      if self:_trailSurface(ow, game) == "water" then
-        ow._lastTrailSurface = nil
-      end
-      self.diag.lastSeed = "count_changed"
-    else
-      -- No existing trailers (e.g. Red/Blue boot): seed new pack
-      -- parked at the player so they walk out under him.
-      self:removeTrailers(ow)
-      trailers = {}
-      self.diag.lastSeed = "parked_at_player"
-      self.diag.entryParks = (self.diag.entryParks or 0) + 1
-      self:_clearTrailHistory(ow)
-      local goals = self:_seedTrailAtPlayer(ow, anchor, #want)
-      for i, spec in ipairs(want) do
-        local role = (spec.kind == "trainer") and "trainer_trailer" or "party_trailer"
-        local cell = goals[i]
-        if not cell or not self:isFollowerCellAllowed(game, ow, nil, cell.x, cell.y, {
-          surface = surface, role = role,
-        }) then
-          cell = { x = anchor.cellX or 0, y = anchor.cellY or 0 }
-        end
-        local bx, by = cell.x, cell.y
-        local okNpc, npc = pcall(function()
-          return self:makeTrailer(game, ow, bx, by, facing, spec.kind, spec.mon, i)
-        end)
-        if not okNpc or not npc then
-          logWarn(self.mod, "trailer spawn failed slot %s: %s", tostring(i), tostring(npc))
-        else
-          placeTrailerAt(npc, bx, by, facing)
-          table.insert(ow.npcs, npc)
-          table.insert(ow.entities, npc)
-          local slot = #trailers + 1
-          trailers[slot] = npc
-          goals[slot] = { x = bx, y = by }
-        end
-      end
-      ow.pokepcTrailers = trailers
-      ow.pokepcTrailCells = goals
-      ow._wildsEntryCooldown = #trailers + 2
-    end
-    ow.pokepcTrailHead = {
-      x = anchor.targetX or anchor.cellX,
-      y = anchor.targetY or anchor.cellY,
-    }
-    self._lastSyncedCount = wantN
-    end  -- inner else (count changed or initial sync)
+    ow.pokepcTrailCells = goals
+    ow.pokepcTrailHead = { x = anchor.cellX, y = anchor.cellY }
   end
 
   local destX = anchor.targetX or anchor.cellX
@@ -2241,51 +2255,17 @@ function ControlEngine:syncTrailers(game, ow, opts)
       else
         head.ledgeHop = nil
       end
-      local vacatedX, vacatedY = head.x, head.y
-      -- Publish the new head position BEFORE trail-goal selection so
-      -- _goalsFromTrailHistory can exclude the cell the player is entering
-      -- (on a doubled-back path that cell can sit inside the history
-      -- buffer — a lag goal on it makes followers walk into the player,
-      -- the True Size "slingshot").
+      local goals = ow.pokepcTrailCells or {}
+      for i = #trailers, 2, -1 do
+        local prev = goals[i - 1]
+        goals[i] = prev and { x = prev.x, y = prev.y }
+          or { x = head.x, y = head.y }
+      end
+      if #trailers >= 1 then
+        goals[1] = { x = head.x, y = head.y }
+      end
+      ow.pokepcTrailCells = goals
       head.x, head.y = destX, destY
-      if self:_visualTrailSpacingActive() then
-        -- Visual-only: consume older trail-history points for large sprites.
-        -- Logical footprint / collision remain one cell per trailer.
-        self:_pushTrailHistory(ow, vacatedX, vacatedY)
-        ow.pokepcTrailCells = self:_goalsFromTrailHistory(
-          ow, trailers, vacatedX, vacatedY)
-      else
-        -- Classic / Voxel-effective-Classic: exact historic 1-cell snake.
-        if ow.pokepcTrailHistory and #ow.pokepcTrailHistory > 0 then
-          self:_clearTrailHistory(ow)
-        end
-        local goals = ow.pokepcTrailCells or {}
-        for i = #trailers, 2, -1 do
-          local prev = goals[i - 1]
-          goals[i] = prev and { x = prev.x, y = prev.y }
-            or { x = vacatedX, y = vacatedY }
-        end
-        if #trailers >= 1 then
-          goals[1] = { x = vacatedX, y = vacatedY }
-        end
-        ow.pokepcTrailCells = goals
-      end
-    end
-  end
-
-  -- The player just committed a step into a cell; any trailer mid-step into
-  -- that SAME cell must abort — they would land on the player (the zigzag
-  -- "steps onto head cell" read on True Size sprites, where the follower
-  -- walks through the player on the doubled-back).  The follower holds at
-  -- its origin cell and re-assigns next frame; the pause is one step.
-  if committed and p and p.moving and p.targetX ~= nil and p.targetY ~= nil then
-    for i, t in ipairs(trailers) do
-      if t.moving and t.targetX ~= nil and t.targetY ~= nil
-         and t.targetX == p.targetX and t.targetY == p.targetY then
-        t.moving = false
-        t.targetX, t.targetY = nil, nil
-        t.progress = 0
-      end
     end
   end
 
@@ -2295,17 +2275,82 @@ function ControlEngine:syncTrailers(game, ow, opts)
   -- next goal shift). Mid-step trailers are left to advanceAllTrailers.
   local Collision = tryRequire("src.world.Collision")
   local goals = ow.pokepcTrailCells or {}
-  -- Reserve both occupied cells and in-flight targets so no trailer can
-  -- enter a cell until its current occupant has actually vacated it.  This
-  -- is the main step-assignment loop's equivalent of the chain pass's
-  -- occupied tracking: on a doubled-back path the lag-indexed goals can
-  -- alias to one physical cell, and two followers stepping into it overlap
-  -- and then shoot ahead (the True Size "slingshot").  During seam
-  -- settlement the trainer's cell is reserved as well, since a translated
-  -- train can momentarily sit geometrically out of order while its members
-  -- catch up at different speeds.
-  local seamReservations = {}
-  if ow._wildsFollowerSeamActive then
+  -- Followers are passable to the trainer, which makes a one-cell corridor
+  -- reversal impossible to resolve in party order without overlap. In
+  -- DISALLOW mode, hold the train while the trainer crosses it, then assign
+  -- trail slots nearest-first until the next hidden reset. ALLOW keeps party
+  -- order and permits the overlap required by that topology.
+  local allowFollowerStacking = self:followerStackingAllowed()
+  if allowFollowerStacking then
+    ow._wildsFollowerPhysicalMode = nil
+    ow._wildsFollowerCrossing = nil
+    ow._wildsFollowerPhysicalOrder = nil
+  end
+  local playerCells = {}
+  if p.cellX ~= nil and p.cellY ~= nil then
+    playerCells[tostring(p.cellX) .. "," .. tostring(p.cellY)] = true
+  end
+  if p.moving and p.targetX ~= nil and p.targetY ~= nil then
+    playerCells[tostring(p.targetX) .. "," .. tostring(p.targetY)] = true
+  end
+  local crossingNow = false
+  for _, npc in ipairs(trailers) do
+    local nx = npc.moving and npc.targetX or npc.cellX
+    local ny = npc.moving and npc.targetY or npc.cellY
+    if not allowFollowerStacking and not npc._wildsDoorQueued
+       and nx ~= nil and ny ~= nil
+       and playerCells[tostring(nx) .. "," .. tostring(ny)] then
+      crossingNow = true
+      break
+    end
+  end
+  if crossingNow then
+    ow._wildsFollowerPhysicalMode = true
+    ow._wildsFollowerCrossing = true
+    ow._wildsFollowerPhysicalOrder = nil
+  elseif ow._wildsFollowerPhysicalMode and ow._wildsFollowerCrossing then
+    ow._wildsFollowerCrossing = nil
+    local remaining, order = {}, {}
+    for _, npc in ipairs(trailers) do remaining[#remaining + 1] = npc end
+    for i = 1, #trailers do
+      local goal = goals[i]
+      local bestIndex, bestDistance
+      for j, npc in ipairs(remaining) do
+        local nx = npc.moving and npc.targetX or npc.cellX
+        local ny = npc.moving and npc.targetY or npc.cellY
+        local distance = goal and math.abs((nx or 0) - goal.x)
+          + math.abs((ny or 0) - goal.y) or j
+        if bestDistance == nil or distance < bestDistance then
+          bestIndex, bestDistance = j, distance
+        end
+      end
+      order[i] = table.remove(remaining, bestIndex or 1)
+    end
+    ow._wildsFollowerPhysicalOrder = order
+  end
+  local physicalSlots
+  if ow._wildsFollowerPhysicalMode then
+    physicalSlots = {}
+    if crossingNow or not ow._wildsFollowerPhysicalOrder then
+      for _, npc in ipairs(trailers) do
+        physicalSlots[npc] = {
+          x = npc.moving and npc.targetX or npc.cellX,
+          y = npc.moving and npc.targetY or npc.cellY,
+        }
+      end
+    else
+      for i, npc in ipairs(ow._wildsFollowerPhysicalOrder) do
+        if npc and goals[i] then physicalSlots[npc] = goals[i] end
+      end
+    end
+  end
+  -- A translated train can momentarily become geometrically out of order
+  -- while its members catch up at different speeds. During seam settlement,
+  -- reserve both occupied cells and in-flight targets so no trailer can enter
+  -- a cell until its current occupant has actually vacated it.
+  local seamReservations
+  if ow._wildsFollowerSeamActive or not allowFollowerStacking then
+    seamReservations = {}
     if p.moving and p.targetX ~= nil and p.targetY ~= nil then
       -- The convoy may enter the trainer's origin on the same cadence while
       -- the trainer vacates it; reserve only the trainer's destination.
@@ -2313,22 +2358,21 @@ function ControlEngine:syncTrailers(game, ow, opts)
     elseif p.cellX ~= nil and p.cellY ~= nil then
       seamReservations[tostring(p.cellX) .. "," .. tostring(p.cellY)] = p
     end
-  end
-  for _, trailer in ipairs(trailers) do
-    if not trailer.moving and trailer.cellX ~= nil and trailer.cellY ~= nil then
-      seamReservations[tostring(trailer.cellX) .. "," .. tostring(trailer.cellY)] = trailer
-    end
-    if trailer.moving and trailer.targetX ~= nil and trailer.targetY ~= nil then
-      seamReservations[tostring(trailer.targetX) .. "," .. tostring(trailer.targetY)] = trailer
+    for _, trailer in ipairs(trailers) do
+      if not trailer._wildsDoorQueued and not trailer.moving
+         and trailer.cellX ~= nil and trailer.cellY ~= nil then
+        seamReservations[tostring(trailer.cellX) .. "," .. tostring(trailer.cellY)] = trailer
+      end
+      if not trailer._wildsDoorQueued and trailer.moving
+         and trailer.targetX ~= nil and trailer.targetY ~= nil then
+        seamReservations[tostring(trailer.targetX) .. "," .. tostring(trailer.targetY)] = trailer
+      end
     end
   end
   local function seamCellFree(x, y, npc)
     if not seamReservations then return true end
     local owner = seamReservations[tostring(x) .. "," .. tostring(y)]
-    if owner == nil or owner == npc then return true end
-    -- Mutual cell exchange (reversal re-spacing): the stationary occupant
-    -- wants the stepper's own cell — let them shuffle past each other.
-    return trailerSwapIntended(npc, owner, trailers, goals, ow)
+    return owner == nil or owner == npc
   end
   local function reserveSeamCell(x, y, npc)
     if seamReservations then
@@ -2341,111 +2385,58 @@ function ControlEngine:syncTrailers(game, ow, opts)
       if seamReservations[key] == npc then seamReservations[key] = nil end
     end
   end
-  local anyStepStarted = false
-  local anyOffGoal = false
-  local anyOnHead = false
-  local inverted = false
-  local prevDist = math.huge
-  for i, npc in ipairs(trailers) do
+  local trailerIndex = {}
+  for i, npc in ipairs(trailers) do trailerIndex[npc] = i end
+  local movementOrder = trailers
+  local physicalSlotIndex = {}
+  if physicalSlots and ow._wildsFollowerPhysicalOrder then
+    movementOrder = ow._wildsFollowerPhysicalOrder
+    for slot, npc in ipairs(movementOrder) do
+      physicalSlotIndex[npc] = slot
+    end
+  end
+  for _, npc in ipairs(movementOrder) do
+    local i = trailerIndex[npc]
+    local goalIndex = physicalSlotIndex[npc] or i
     if npc.moving then
       -- Trailer update owns px/py mid-step; do not overwrite.
-      anyStepStarted = true
     else
-      -- Scramble probe (stationary pack only): a packed train's slot order
-      -- is monotonic in head-distance (1,2,3...).  A later follower CLOSER
-      -- to the head than an earlier one means the pack swapped order (the
-      -- reversal fold) and is deadlocked — that arms the fast re-seed.
-      -- The entry drain is excluded separately via anyOnHead.
-      local d = math.abs((npc.cellX or 0) - head.x) + math.abs((npc.cellY or 0) - head.y)
-      if d < prevDist and prevDist ~= math.huge then inverted = true end
-      prevDist = d
-      if d == 0 then anyOnHead = true end
-      local cell = goals[i] or { x = anchor.cellX, y = anchor.cellY }
+      local cell = (physicalSlots and physicalSlots[npc]) or goals[i]
+        or { x = anchor.cellX, y = anchor.cellY }
       local gx, gy = cell.x, cell.y
       local role = npc.wildsFollowerRole or "party_trailer"
       if not self:isFollowerCellAllowed(game, ow, npc, gx, gy, {
         surface = surface, role = role,
       }) then
-        -- Goal invalid for this surface: park on the anchor's cell instead of
-        -- re-picking behind its facing (a door-facing points into the
-        -- building; the behind cells may be an enclosed pocket the pack can
-        -- never path out of).  It walks out as the trail re-opens.
-        gx, gy = anchor.cellX or 0, anchor.cellY or 0
-        goals[i] = { x = gx, y = gy }
+        -- Goal invalid for this surface: re-pick a valid cell behind the player.
+        gx, gy = self:_walkableBehind(ow, anchor.cellX or 0, anchor.cellY or 0,
+                                      facing, goalIndex, npc, game, role)
+        goals[goalIndex] = { x = gx, y = gy }
       end
       if npc.cellX ~= gx or npc.cellY ~= gy then
-        anyOffGoal = true
         local originX, originY = npc.cellX, npc.cellY
         local ok = self:_assignTrailerStep(
-          game, ow, npc, gx, gy, surface, role, stepClock, facing, seamCellFree, i)
+          game, ow, npc, gx, gy, surface, role, stepClock, facing, seamCellFree)
         if ok then
-          anyStepStarted = true
           releaseSeamCell(originX, originY, npc)
           reserveSeamCell(npc.targetX, npc.targetY, npc)
+          if npc._wildsDoorQueued then
+            npc._wildsDoorQueued = nil
+            addIdentity(ow.npcs, npc)
+            addIdentity(ow.entities, npc)
+          end
           -- Keep the trail cell aligned with the trailer's actual aim
           -- (including ledge-hop extension) for the catch-up chain pass.
-          goals[i] = { x = npc._wildsGoalX, y = npc._wildsGoalY }
+          goals[goalIndex] = { x = npc._wildsGoalX, y = npc._wildsGoalY }
         end
       else
         npc._wildsGoalX, npc._wildsGoalY = nil, nil
+        npc._wildsRouteGoalX, npc._wildsRouteGoalY = nil, nil
+        npc._wildsRouteVisited = nil
       end
     end
   end
-
-  -- Jam recovery: when the pack should be walking but NO trailer could start
-  -- a step while some trailer is off its goal, the trail goals have scrambled
-  -- (a reversal walked the pack back over its own trail — the fold) and
-  -- single-file stepping can never re-order the pack: the follower that
-  -- reached its goal first parks on the path and the rest deadlock behind
-  -- it.  Re-seed the pack along the player's actual walked trail instead:
-  -- the trail cells are ordered by construction (one cell per follower), so
-  -- a re-seed restores slot order and the pack follows cleanly.
-  --
-  -- Latency: a SCRAMBLED pack (slot order inverted) is re-seeded almost
-  -- immediately — the counter jumps by TRAIL_JAM_FAST_STEP per stalled
-  -- frame, so the freeze is imperceptible (~2 frames).  Non-inverted stalls
-  -- (e.g. a pack blocked against walls) wait TRAIL_JAM_THRESHOLD frames.
-  -- The entry drain is excluded by anyOnHead (parked followers sit on the
-  -- head cell and drain naturally when the player walks — never a jam) and
-  -- the entry cooldown; TRAIL_JAM_COOLDOWN frames of quiet must pass before
-  -- a re-seed can fire again, so a re-form can't oscillate into repeated
-  -- pops.
-  if ow._wildsJamCooldown and ow._wildsJamCooldown > 0 then
-    ow._wildsJamCooldown = ow._wildsJamCooldown - 1
-  end
-  if not anyStepStarted and anyOffGoal and not anyOnHead
-     and (ow._wildsEntryCooldown == nil or ow._wildsEntryCooldown <= 0)
-     and (ow._wildsJamCooldown == nil or ow._wildsJamCooldown <= 0) then
-    ow._wildsJamFrames = (ow._wildsJamFrames or 0)
-      + (inverted and TRAIL_JAM_FAST_STEP or 1)
-    if ow._wildsJamFrames >= TRAIL_JAM_THRESHOLD then
-      ow._wildsJamFrames = 0
-      ow._wildsJamCooldown = TRAIL_JAM_COOLDOWN
-      local seedGoals = self:_seedTrailBehind(ow, anchor, facing, #trailers, game, surface)
-      local reformed = 0
-      for i, npc in ipairs(trailers) do
-        local c = seedGoals and seedGoals[i]
-        if c and self:isFollowerCellAllowed(game, ow, npc, c.x, c.y, {
-          surface = surface, role = npc.wildsFollowerRole or "party_trailer",
-        }) then
-          placeTrailerAt(npc, c.x, c.y, npc.facing or facing)
-          npc.targetX, npc.targetY = nil, nil
-          npc.moving = false
-          npc.progress = 0
-          goals[i] = { x = c.x, y = c.y }
-          reformed = reformed + 1
-        end
-      end
-      if reformed > 0 then
-        ow.pokepcTrailCells = goals
-        self.diag.lastSeed = "jam_reform"
-        self.diag.jamReforms = (self.diag.jamReforms or 0) + 1
-      end
-    end
-  else
-    ow._wildsJamFrames = 0
-  end
-  return true
+  self:_normalizeTrailerMembership(ow, trailers)
 end
 
 --- Assign one step for a trailer toward (gx, gy). Corner-navigates, handles
@@ -2454,31 +2445,17 @@ end
 -- consecutive steps without waiting for the next goal shift. Returns true
 -- when a step started; false when blocked (no adjacent follower cell).
 function ControlEngine:_assignTrailerStep(game, ow, npc, gx, gy, surface, role,
-                                           stepClock, facing, cellFree, slot)
+                                           stepClock, facing, cellFree)
   local Collision = tryRequire("src.world.Collision")
-  -- A follower must never walk onto the cell the trail head currently
-  -- occupies (the player's cell).  Path doubling (a reversal over walked
-  -- ground) can leave a stale goal or step aim on that cell; stepping in
-  -- reads as the True Size "slingshot".  The follower holds position until
-  -- the goal shifts away.  Parked pack members already on the head cell
-  -- are exempt — they step OFF it normally during the entry drain.
-  local head = ow and ow.pokepcTrailHead
-  local hx, hy = head and head.x, head and head.y
-  local onHead = (npc.cellX or 0) == hx and (npc.cellY or 0) == hy
-  if hx ~= nil and hy ~= nil and gx == hx and gy == hy and not onHead then
-    return false
-  end
   local far = math.abs((npc.cellX or 0) - gx) + math.abs((npc.cellY or 0) - gy)
+  if npc._wildsRouteGoalX ~= gx or npc._wildsRouteGoalY ~= gy then
+    npc._wildsRouteGoalX, npc._wildsRouteGoalY = gx, gy
+    npc._wildsRouteVisited = {
+      [tostring(npc.cellX or 0) .. "," .. tostring(npc.cellY or 0)] = true,
+    }
+  end
   local step = self:_pickTrailerStep(game, ow, npc, gx, gy, surface, role,
                                      cellFree)
-  -- The picked step can still land on the head cell even when the goal is
-  -- behind it (the goal lies on the far side of the player, e.g. after a
-  -- second reversal).  The follower holds position instead of walking
-  -- through the player; it resumes once the head moves away.
-  if step and hx ~= nil and hy ~= nil and not onHead
-     and step.x == hx and step.y == hy then
-    return false
-  end
   if not step then
     -- No valid adjacent cell (wall pocket). Only hard-warp when the trailer
     -- is so far that waiting would strand it forever; mid-range blocked
@@ -2496,6 +2473,7 @@ function ControlEngine:_assignTrailerStep(game, ow, npc, gx, gy, surface, role,
   npc.targetX = step.x
   npc.targetY = step.y
   npc._wildsGoalX, npc._wildsGoalY = gx, gy
+  npc._wildsAssignedGoalX, npc._wildsAssignedGoalY = gx, gy
   -- When _pickTrailerStep already identified this as a ledge hop the
   -- target coordinates, hop flag, and goal chain are already set for the
   -- two-cell landing; skip the secondary ledge re-detection.
@@ -2522,19 +2500,7 @@ function ControlEngine:_assignTrailerStep(game, ow, npc, gx, gy, surface, role,
   -- the straggler moves continuously instead of bursting 8 frames then
   -- freezing 8 frames waiting for the next goal shift (the tick-tock drag).
   -- Ledge hops always use full-length frames for the arc animation.
-  --
-  -- Double cadence is reserved for GENUINE stragglers — a trailer more than
-  -- one cell behind its convoy slot (head-distance > slot + 1).  On a
-  -- reversal the tightly packed train's trail-history goals can jump 2+ cells
-  -- (doubled-back lag indexing) while every member is still right behind the
-  -- head; treating that as "falling behind" makes the whole pack DASH through
-  -- the fold at double speed — the visible True Size "slingshot".  Folds
-  -- resolve by walking at normal cadence (the swap allowance lets the
-  -- crossing members shuffle past), which reads as a smooth turnaround.
-  local headDist = (hx ~= nil and hy ~= nil)
-    and (math.abs((npc.cellX or 0) - hx) + math.abs((npc.cellY or 0) - hy)) or 0
-  local lagging = headDist > (slot or 1) + 1
-  if not npc.hopStep and far > 1 and lagging then
+  if not npc.hopStep and far > 1 then
     npc.stepFrames = math.max(1, math.floor(stepClock / 2))
   else
     npc.stepFrames = stepClock
@@ -2563,51 +2529,53 @@ function ControlEngine:_chainCatchUpSteps(game, ow, stepClock)
   stepClock = stepClock or (p and (p.stepFramesCur or p.stepFrames)) or 16
   local surface = self:_trailSurface(ow, game)
   local assigned = 0
-  -- Track cells occupied by other trailers (including mid-step targets)
-  -- so followers can't step on top of each other — the root cause of
-  -- the "slingshot" effect where overlapping followers shoot ahead.
-  local occupied = {}
-  for _, npc in ipairs(trailers) do
-    if npc then
-      occupied[(npc.cellX or 0) .. "," .. (npc.cellY or 0)] = true
-      if npc.moving and npc.targetX ~= nil and npc.targetY ~= nil then
-        occupied[npc.targetX .. "," .. npc.targetY] = true
+  local allowFollowerStacking = self:followerStackingAllowed()
+  local reservations
+  if not allowFollowerStacking then
+    reservations = {}
+    if p and p.moving and p.targetX ~= nil and p.targetY ~= nil then
+      reservations[tostring(p.targetX) .. "," .. tostring(p.targetY)] = p
+    elseif p and p.cellX ~= nil and p.cellY ~= nil then
+      reservations[tostring(p.cellX) .. "," .. tostring(p.cellY)] = p
+    end
+    for _, follower in ipairs(trailers) do
+      if not follower._wildsDoorQueued then
+        local x = follower.moving and follower.targetX or follower.cellX
+        local y = follower.moving and follower.targetY or follower.cellY
+        if x ~= nil and y ~= nil then
+          reservations[tostring(x) .. "," .. tostring(y)] = follower
+        end
       end
     end
   end
-  local function cellFree(x, y, selfNpc)
-    -- A cell is free if no OTHER trailer occupies it (current cell or
-    -- mid-step target).  A trailer's own current cell is always free
-    -- (it's stepping away from it).  A moving trailer's current cell is
-    -- also free for others — the occupant is vacating it.
-    local key = x .. "," .. y
-    local owner = occupied[key]
-    if not owner then return true end
-    -- selfNpc is the npc passed by _pickTrailerStep; if a table is stored
-    -- as value we can compare identity.  Our occupied set uses `true` as
-    -- values, so we check by key only and allow self-vacancy: if the
-    -- occupying trailer is moving, its current cell will be vacated.
-    for _, npc in ipairs(trailers) do
-      local cx, cy = npc.cellX or 0, npc.cellY or 0
-      if cx == x and cy == y then
-        if npc == selfNpc then return true end  -- self
-        if npc.moving then return true end     -- vacating
-        -- Mutual cell exchange (reversal re-spacing): the stationary
-        -- occupant wants this stepper's own cell — let them shuffle past.
-        return trailerSwapIntended(selfNpc, npc, trailers, goals, ow)
-      end
-      if npc.moving and npc.targetX == x and npc.targetY == y then
-        if npc == selfNpc then return true end  -- self
-        return false  -- another trailer heading here
-      end
-    end
-    return false
+  local function cellFree(x, y, npc)
+    if not reservations then return true end
+    local owner = reservations[tostring(x) .. "," .. tostring(y)]
+    return owner == nil or owner == npc
   end
-  for i, npc in ipairs(trailers) do
+  local function release(x, y, npc)
+    if not reservations then return end
+    local key = tostring(x) .. "," .. tostring(y)
+    if reservations[key] == npc then reservations[key] = nil end
+  end
+  local function reserve(x, y, npc)
+    if reservations and x ~= nil and y ~= nil then
+      reservations[tostring(x) .. "," .. tostring(y)] = npc
+    end
+  end
+  local trailerIndex, physicalGoal = {}, {}
+  for i, npc in ipairs(trailers) do trailerIndex[npc] = i end
+  local movementOrder = trailers
+  if ow._wildsFollowerPhysicalOrder then
+    movementOrder = ow._wildsFollowerPhysicalOrder
+    for i, npc in ipairs(movementOrder) do physicalGoal[npc] = goals[i] end
+  end
+  for _, npc in ipairs(movementOrder) do
+    local i = trailerIndex[npc]
     if npc and not npc.moving then
       local gx, gy = npc._wildsGoalX, npc._wildsGoalY
       if gx == nil then
-        local cell = goals[i]
+        local cell = physicalGoal[npc] or goals[i]
         if cell then gx, gy = cell.x, cell.y end
       end
       if gx ~= nil then
@@ -2615,30 +2583,17 @@ function ControlEngine:_chainCatchUpSteps(game, ow, stepClock)
         if far > 0 and self:isFollowerCellAllowed(game, ow, npc, gx, gy, {
           surface = surface, role = npc.wildsFollowerRole or "party_trailer",
         }) then
+          local originX, originY = npc.cellX, npc.cellY
           local ok = self:_assignTrailerStep(game, ow, npc, gx, gy, surface,
-            npc.wildsFollowerRole or "party_trailer", stepClock, facing, cellFree, i)
+            npc.wildsFollowerRole or "party_trailer", stepClock, facing,
+            cellFree)
           if ok then
-            -- Mark the step target as occupied so later trailers don't
-            -- step into it.
-            if npc.targetX ~= nil and npc.targetY ~= nil then
-              occupied[npc.targetX .. "," .. npc.targetY] = true
-            end
+            release(originX, originY, npc)
+            reserve(npc.targetX, npc.targetY, npc)
             -- Chain at catch-up cadence for normal steps; ledge hops keep
             -- full-length frames so the arc animation plays out properly.
-            -- Same straggler gate as the main assignment: mid-reversal-fold
-            -- trailers re-step immediately (no freeze) but at NORMAL cadence
-            -- so the pack turns smoothly instead of dashing through the fold.
             if not npc.hopStep then
-              local head = ow and ow.pokepcTrailHead
-              local chx, chy = head and head.x, head and head.y
-              local headDist = (chx ~= nil and chy ~= nil)
-                and (math.abs((npc.cellX or 0) - chx)
-                     + math.abs((npc.cellY or 0) - chy)) or 0
-              if headDist > i + 1 then
-                npc.stepFrames = math.max(1, math.floor(stepClock / 2))
-              else
-                npc.stepFrames = stepClock
-              end
+              npc.stepFrames = math.max(1, math.floor(stepClock / 2))
             end
             assigned = assigned + 1
           end
@@ -2724,30 +2679,16 @@ function ControlEngine:update(game, ow, opts)
     self:forceYellowStockPikachuArt(ow, game)
     self:syncPlayerControlVisual(game, ow)
     if self._pendingMapTrailerSync or opts.mapEnter then
-      -- A fresh (non-connection) map entry parks the pack on the player's
-      -- cell so it walks out from under him instead of materializing behind
-      -- his facing (stuck behind buildings / walls on door exits).
-      local spawnAtPlayer = self._pendingSpawnAtPlayer == true
-      if spawnAtPlayer then
-        -- Park the stock Yellow Pikachu explicitly (engine version
-        -- independent) before the trailers anchor to it.  Mark the entry
-        -- parking so the Yellow collapse heuristic doesn't re-seed the pack
-        -- behind the stock on the very next frame.
-        pcall(function() self:_parkStockPikachuAtPlayer(ow) end)
-        ow._wildsEntryParked = true
-      end
-      local _, syncRes = self:syncTrailers(game, ow,
-                                           { mapEnter = true, spawnAtPlayer = spawnAtPlayer })
-      if syncRes == "no_context" then
-        -- World not live yet (transitional frame): keep the pending entry
-        -- so the next update still parks the pack at the player instead of
-        -- seeding it behind his facing.
-        self._pendingMapTrailerSync = true
-        self._pendingSpawnAtPlayer = spawnAtPlayer
-      else
-        self._pendingMapTrailerSync = false
-        self._pendingSpawnAtPlayer = false
-      end
+      local freshEntry = self._pendingFreshMapEntry == true
+      local immediateEntry = self._pendingImmediateMapEntry == true
+      self._pendingMapTrailerSync = false
+      self._pendingFreshMapEntry = false
+      self._pendingImmediateMapEntry = false
+      self:syncTrailers(game, ow, {
+        mapEnter = true,
+        freshEntry = freshEntry and not immediateEntry,
+        materializeImmediately = immediateEntry,
+      })
     else
       self:syncTrailers(game, ow, {})
     end
@@ -2766,15 +2707,9 @@ function ControlEngine:update(game, ow, opts)
     end
 
     self:advanceAllTrailers(ow)
-    -- After parking the pack on the player during a map entry, suppress
-    -- catch-up steps for a brief cooldown so the trail expands naturally
-    -- one follower per step.  Without this, followers stepping from a
-    -- shared cell can overlap and slingshot ahead.
-    if ow._wildsEntryCooldown and ow._wildsEntryCooldown > 0 then
-      ow._wildsEntryCooldown = ow._wildsEntryCooldown - 1
-    else
-      self:_chainCatchUpSteps(game, ow)
-    end
+    -- Stragglers re-step the moment they land so the pack closes gaps
+    -- continuously instead of freezing between goal shifts.
+    self:_chainCatchUpSteps(game, ow)
     self:_finishConnectionHandoffIfComplete(ow)
     self:_traceSurf(game, ow)
   end)
@@ -2791,19 +2726,10 @@ end
 -- so submerged sheets take effect the moment the player enters water and
 -- land sheets restore when they step out.
 --
--- The poke_followers submerged art is the **GSC / Poke Followers** water
--- presentation (Classic 16×16, half-submerged behind a waterline).  It is
--- only derived when that sprite style is active; HGSS / PokeMMO (True
--- Size) and Pokédex trailers fall straight through to the standard
--- resolveFollowerSprite chain, which serves the style's own water art
--- (true_size swimming/levitate sheets / water registry) — never the GSC
--- classic sheets, so True Size surf never drops back to GSC.
---
--- GSC water path: derives the submerged poke_followers art at load from the
--- coloured LAND sheet (follower_NNN_{variant}.png) via
--- LuminanceSheet.submergedFor — waterline mask + foam/blue water line,
--- cached in the save dir, no separate _submerged.png files.  Falls back to
--- the standard resolveFollowerSprite chain when no submerged sheet exists.
+-- Water path: loads poke_followers/follower_NNN_submerged.png directly via
+-- fsExists instead of going through the resolution chain (whose mod:read
+-- existence check can fail for binary assets).  Falls back to the standard
+-- resolveFollowerSprite chain when no submerged sheet exists.
 function ControlEngine:_refreshTrailerWaterSprites(game, ow, surface)
   if not (ow and ow.pokepcTrailers) then return end
   local SpriteRenderer = tryRequire("src.render.SpriteRenderer")
@@ -2812,20 +2738,6 @@ function ControlEngine:_refreshTrailerWaterSprites(game, ow, surface)
   local AnimatedSprites = nil
   pcall(function() AnimatedSprites = V.require("animated_sprites") end)
 
-  -- Only the GSC / Poke Followers style uses the derived submerged art.
-  local gscSubmerged = false
-  if surface == "water" then
-    local style = "followers"
-    local okCfg, Config = pcall(function() return V.require("config") end)
-    if okCfg and Config and type(Config.spriteStyle) == "function" then
-      style = Config.spriteStyle(self.mod)
-      if type(Config.normalizeSpriteStyle) == "function" then
-        style = Config.normalizeSpriteStyle(style)
-      end
-    end
-    gscSubmerged = style == "followers"
-  end
-
   for _, npc in ipairs(ow.pokepcTrailers) do
     if npc and npc.pokepcTrailerKind == "mon" and npc.pokepcMon then
       local mon = npc.pokepcMon
@@ -2833,11 +2745,9 @@ function ControlEngine:_refreshTrailerWaterSprites(game, ow, surface)
       local shiny = isShinyMon(mon) or (npc.pokepcShiny == true)
       local resolved = nil
 
-      if surface == "water" and gscSubmerged then
-        -- Derive the submerged poke_followers art at load from the coloured
-        -- LAND sheet (follower_NNN_{variant}.png) via LuminanceSheet.submergedFor
-        -- — waterline mask + foam/blue water line, cached in the save dir, no
-        -- separate _submerged.png files.  Pick the sheet by COLORS mode.
+      if surface == "water" then
+        -- Load the submerged poke_followers sheet directly.  Naming is
+        -- follower_NNN_{variant}_submerged.png; pick based on COLORS mode.
         local dex = AnimatedSprites and AnimatedSprites.resolveSpeciesId
           and AnimatedSprites.resolveSpeciesId(species, game, self.mod)
         if dex then
@@ -2846,18 +2756,19 @@ function ControlEngine:_refreshTrailerWaterSprites(game, ow, surface)
           local LuminanceSheet = nil
           pcall(function() LuminanceSheet = V.require("luminance_sheet") end)
           -- Luminance-based shading: every non-ADVANCED mode derives the
-          -- 3-shade luminance sheet from the submerged art at load (cached
-          -- in the save dir) and serves it with trueColor=false, so the
-          -- engine's zone pass colors it out of the mode palette. ADVANCED
-          -- keeps the submerged colored (shiny/normal) sheet.
+          -- 3-shade luminance sheet from the colored submerged art at load
+          -- (cached in the save dir — no separate -grayscale_submerged
+          -- files) and serves it with trueColor=false, so the engine's zone
+          -- pass colors it out of the mode palette. ADVANCED keeps the
+          -- colored (shiny/normal) submerged sheets.
           local redpp = Config and Config.paletteFxRedpp and Config.paletteFxRedpp()
           local tryVariants = {}
           if not redpp then
-            tryVariants = { "normal" }
+            tryVariants = { "normal_submerged" }
           elseif shiny then
-            tryVariants = { "shiny", "normal" }
+            tryVariants = { "shiny_submerged", "normal_submerged" }
           else
-            tryVariants = { "normal" }
+            tryVariants = { "normal_submerged" }
           end
           for _, v in ipairs(tryVariants) do
             local rel = string.format(
@@ -2874,31 +2785,28 @@ function ControlEngine:_refreshTrailerWaterSprites(game, ow, surface)
                 and love.filesystem.getInfo(loadPath))
                or (love and love.filesystem and love.filesystem.getInfo
                    and love.filesystem.getInfo(rel)) then
-              local subPath = LuminanceSheet and LuminanceSheet.submergedFor(loadPath)
-              if subPath then
-                local luma = (not redpp) and LuminanceSheet
-                  and LuminanceSheet.pathFor(subPath) or nil
-                local image = luma or subPath
-                resolved = {
-                  image = image,
-                  frames = 6,
-                  walker = true,
-                  -- trueColor travels with the art: luminance sheets are false
-                  -- so the zone pass colors them; colored (ADVANCED / headless
-                  -- fallback) is true so it draws raw.
-                  trueColor = luma == nil,
-                  id = "SPRITE_WILDS_FOLLOWER_SUBMERGED_" .. tostring(dex),
-                }
-                break
-              end
+              local luma = (not redpp) and LuminanceSheet
+                and LuminanceSheet.pathFor(loadPath) or nil
+              local image = luma or loadPath
+              resolved = {
+                image = image,
+                frames = 6,
+                walker = true,
+                -- trueColor travels with the art: luminance sheets are false
+                -- so the zone pass colors them; colored (ADVANCED / headless
+                -- fallback) is true so it draws raw.
+                trueColor = luma == nil,
+                id = "SPRITE_WILDS_FOLLOWER_SUBMERGED_" .. tostring(dex),
+              }
+              break
             end
           end
         end
       end
 
       if not resolved then
-        -- No submerged sheet (land surface, non-GSC style, or species outside
-        -- the set).  Fall back to the standard sprite resolution chain.
+        -- No submerged sheet (land surface, or species outside the set).
+        -- Fall back to the standard sprite resolution chain.
         resolved = self:resolveFollowerSprite({
           species = species,
           shiny = shiny,
@@ -2910,9 +2818,14 @@ function ControlEngine:_refreshTrailerWaterSprites(game, ow, surface)
       end
 
       if resolved and resolved.image then
-        local ok, sprite = pcall(SpriteRenderer.new, spriteDefWithGeometry(resolved, {
+        local ok, sprite = pcall(SpriteRenderer.new, {
+          id = resolved.id or "SPRITE_WILDS_FOLLOWER_MON",
+          image = resolved.image,
+          frames = resolved.frames or 6,
+          walker = resolved.walker ~= false,
+          trueColor = resolved.trueColor ~= false,
           pokepcShiny = shiny and true or false,
-        }), npc.id)
+        }, npc.id)
         if ok and sprite then
           npc.sprite = sprite
           npc._wildsFollowerSpecies = species
@@ -2920,43 +2833,6 @@ function ControlEngine:_refreshTrailerWaterSprites(game, ow, surface)
       end
       npc.wildsFollowerWater = (surface == "water")
       npc.spriteState = surface
-    end
-  end
-end
-
---- Resolve sprite art for every mon trailer from its current pokepcMon.
--- Call after species-swap or count-changed inline updates to refresh sprites
--- so a trailer doesn't keep showing the old mon's art after its mon ref changed.
-function ControlEngine:_refreshTrailerMonSprites(game, ow, surface)
-  if not (ow and ow.pokepcTrailers) then return end
-  local SpriteRenderer = tryRequire("src.render.SpriteRenderer")
-  if not (SpriteRenderer and SpriteRenderer.new) then return end
-  surface = surface or self:_trailSurface(ow, game) or "land"
-
-  for _, npc in ipairs(ow.pokepcTrailers) do
-    if npc and npc.pokepcTrailerKind == "mon" and npc.pokepcMon then
-      local mon = npc.pokepcMon
-      local species = mon.species or npc._wildsFollowerSpecies
-      if species then
-        local shiny = isShinyMon(mon) or (npc.pokepcShiny == true)
-        local resolved = self:resolveFollowerSprite({
-          species = species,
-          shiny = shiny,
-          form = mon.form,
-          surface = surface,
-          role = "party_trailer",
-          game = game,
-        })
-        if resolved and resolved.image then
-          local ok, sprite = pcall(SpriteRenderer.new, spriteDefWithGeometry(resolved, {
-            pokepcShiny = shiny and true or false,
-          }), npc.id)
-          if ok and sprite then
-            npc.sprite = sprite
-            npc._wildsFollowerSpecies = species
-          end
-        end
-      end
     end
   end
 end
@@ -3096,40 +2972,12 @@ function ControlEngine:_installOverworldUpdateWrap()
     engine.diag.overworldUpdateCalls = (engine.diag.overworldUpdateCalls or 0) + 1
     -- After vanilla: player.targetX/Y for this logic frame are committed,
     -- and stock npc:update has already run (trailer.update is a no-op).
-    --
-    -- Cutscene gate: during dialogs / healing animations the vanilla
-    -- PikachuFollower.shouldSpawn returns false.  When it does and the
-    -- player isn't surfing (surfing also trips vanilla shouldSpawn but
-    -- trailers still need to follow on water), purge trailers and skip
-    -- the engine update so they stay hidden for the cutscene duration.
-    --
-    -- During map transitions (pending handoff or sync is queued) the
-    -- player state may be indeterminate — never treat as cutscene.
-    local game = engine:_game()
-    local vanillaSpawn = engine._vanillaShouldSpawn
-    local transitioning = engine._pendingConnectionHandoff ~= nil
-      or engine._pendingMapTrailerSync == true
-    -- The cutscene gate is Yellow-only: vanilla shouldSpawn reflects the
-    -- stock Pikachu (healing/dialog hiding).  In Red/Blue vanilla
-    -- shouldSpawn is false whenever no Pikachu is in the party — gating on
-    -- it would freeze the whole pack on land (Red/Blue hides trailers via
-    -- map.exited -> removeTrailers instead).
-    local yellow = engine:_isYellow()
-    local inCutscene = yellow and not transitioning
-      and vanillaSpawn and not vanillaSpawn(game, owSelf)
-      and not (owSelf.player and owSelf.player.surfing)
-    if inCutscene then
-      -- Skip the engine update so trailers aren't re-added to entities
-      -- during the cutscene.  The engine's own rendering system hides
-      -- NPCs during dialogs / healing — our job is to not fight it.
-    else
-      pcall(function()
-        engine:update(game, owSelf, {
-          dt = dt,
-          source = "overworld",
-        })
-      end)
-    end
+    pcall(function()
+      engine:update(engine:_game(), owSelf, {
+        dt = dt,
+        source = "overworld",
+      })
+    end)
     return a, b, c, d, e
   end
   OverworldState.update = owUpdateWrap
@@ -3153,67 +3001,6 @@ function ControlEngine:_restoreOverworldUpdateWrap()
   self._owOrigUpdate = nil
 end
 
---- Install mod event subscriptions (map.entered, game.ready, etc.).
--- Called from install() before the PF check, so Red/Blue also gets events.
-function ControlEngine:_installEventSubscriptions()
-  local engine = self
-  local mod = self.mod
-  if not (mod and mod.events and mod.events.on) then return end
-
-  local function subscribe(name, callback)
-    local ok, off = pcall(mod.events.on, mod.events, name, callback)
-    if ok and type(off) == "function" then
-      engine._eventOff[#engine._eventOff + 1] = off
-    elseif not ok then
-      logWarn(mod, "event subscription failed (%s): %s", tostring(name), tostring(off))
-    end
-  end
-  subscribe("mod.options_changed", function(payload)
-      if payload and (payload.mod == mod.id) then
-        engine._optCache = {}
-      end
-    end)
-  subscribe("map.exited", function(payload)
-      local game = engine:_game()
-      local ow = game and game.overworld
-      engine:_captureMapExit(game, ow, payload)
-      -- Remove trailers from the overworld so they disappear during
-      -- transitions (healing, warps, doors).  Connection handoffs
-      -- reattach them in _applyConnectionHandoff; other entries
-      -- re-create them fresh via spawnAtPlayer.
-      pcall(function() engine:removeTrailers(ow) end)
-    end)
-  subscribe("map.entered", function(payload)
-      local game = engine:_game()
-      local ow = game and game.overworld
-      pcall(function() engine:syncPlayerControlVisual(game, ow) end)
-      engine:_queueMapEntry(game, ow, payload)
-      engine._pendingMapTrailerSync = true
-      -- Seamless outside-to-outside connections keep the existing train
-      -- (translated by _applyConnectionHandoff); any other entry (warp /
-      -- door / boot / healing) parks the pack on the player's cell.
-      if not (payload and payload.via == "connection") then
-        engine._pendingSpawnAtPlayer = true
-        -- Remove any leftover trailers from the previous map immediately
-        -- so they don't remain visible during transitions (healing, etc.)
-        -- before the next update() processes the spawn-at-player sync.
-        if ow then pcall(function() engine:removeTrailers(ow) end) end
-      end
-    end)
-  subscribe("game.ready", function()
-      local game = engine:_game()
-      engine._mapExitSnapshot = nil
-      engine._pendingConnectionHandoff = nil
-      engine:alignSaveFromOptions(game)
-      pcall(function()
-        engine:syncPlayerControlVisual(game, game and game.overworld)
-      end)
-      engine._pendingMapTrailerSync = true
-      engine._pendingSpawnAtPlayer = true
-      pcall(function() engine:_installTalkWrap() end)
-    end)
-end
-
 --- Install PikachuFollower hooks. Idempotent; restores previous on reinstall.
 -- Returns false, "no_engine" when NPC/PikachuFollower are unavailable (tests).
 function ControlEngine:install()
@@ -3221,32 +3008,11 @@ function ControlEngine:install()
     self:restore()
   end
 
-  -- Always install the OverworldController update wrap so trailers
-  -- tick in every version (Red / Blue / Yellow).  This must succeed
-  -- even when PikachuFollower is absent (Red / Blue).
-  local owWrapOk = self:_installOverworldUpdateWrap()
-
-  -- Always install event subscriptions (map.entered, game.ready, etc.)
-  -- regardless of PF availability.  Red/Blue needs these for the OW
-  -- update wrap to work (it relies on _pendingMapTrailerSync).
-  self:_installEventSubscriptions()
-
   local PF = tryRequire("src.world.PikachuFollower")
   local NPC = tryRequire("src.world.NPC")
   if not PF or not NPC then
-    -- Red / Blue: no PikachuFollower, but OverworldController.update
-    -- is now wrapped and events are subscribed.  Return partial so
-    -- lifecycle does NOT install its own hooks (which also need PF) —
-    -- trailers are handled by the OW update wrap alone.
-    if owWrapOk then
-      self._installed = true
-      return true, "ow_only"
-    end
     return false, "no_engine"
   end
-
-  -- PF is available: set the trailer update owner (overworld or fallback).
-  self._trailerUpdateOwner = owWrapOk and "overworld" or "pikachu_follower"
 
   -- Hot-reload: restore any previous control-engine install first.
   local previous = rawget(PF, Constants.CONTROL_ENGINE_STATE_KEY)
@@ -3271,6 +3037,10 @@ function ControlEngine:install()
   local origFollowerUpdate = PF.update
   local origOnMap = PF.onMapEntered
   local origStarterInParty = PF.starterInParty
+
+  -- Prefer OverworldController.update as the sole trailer tick owner.
+  local owWrapOk = self:_installOverworldUpdateWrap()
+  self._trailerUpdateOwner = owWrapOk and "overworld" or "pikachu_follower"
 
   local function wrappedUpdate(game, ow, ...)
     engine.diag.wrappedUpdateCalls = (engine.diag.wrappedUpdateCalls or 0) + 1
@@ -3340,6 +3110,53 @@ function ControlEngine:install()
     self._trailerUpdateOwner = "overworld"
   end
 
+  local mod = self.mod
+  if mod and mod.events and mod.events.on then
+    local function subscribe(name, callback)
+      local ok, off = pcall(mod.events.on, mod.events, name, callback)
+      if ok and type(off) == "function" then
+        engine._eventOff[#engine._eventOff + 1] = off
+      elseif not ok then
+        logWarn(mod, "event subscription failed (%s): %s", tostring(name), tostring(off))
+      end
+    end
+    subscribe("mod.options_changed", function(payload)
+        if payload and (payload.mod == mod.id) then
+          engine._optCache = {}
+        end
+      end)
+    subscribe("map.exited", function(payload)
+        local game = engine:_game()
+        local ow = game and game.overworld
+        engine:_captureMapExit(game, ow, payload)
+      end)
+    subscribe("map.entered", function(payload)
+        local game = engine:_game()
+        local ow = game and game.overworld
+        pcall(function() engine:syncPlayerControlVisual(game, ow) end)
+        engine:_queueMapEntry(game, ow, payload)
+        engine._pendingMapTrailerSync = true
+        -- Seamless outside-to-outside connections keep the existing train
+        -- (translated by _applyConnectionHandoff); any other entry (warp /
+        -- door / boot) parks the pack on the player's cell.
+        if not (payload and payload.via == "connection") then
+          engine._pendingSpawnAtPlayer = true
+        end
+      end)
+    subscribe("game.ready", function()
+        local game = engine:_game()
+        engine._mapExitSnapshot = nil
+        engine._pendingConnectionHandoff = nil
+        engine._pendingFreshMapEntry = false
+        engine:alignSaveFromOptions(game)
+        pcall(function()
+          engine:syncPlayerControlVisual(game, game and game.overworld)
+        end)
+        engine._pendingMapTrailerSync = true
+        pcall(function() engine:_installTalkWrap() end)
+      end)
+  end
+
   local restoreState = {
     originalUpdate = origFollowerUpdate,
     originalOnMapEntered = origOnMap,
@@ -3365,6 +3182,7 @@ function ControlEngine:install()
     engine._eventOff = {}
     engine._mapExitSnapshot = nil
     engine._pendingConnectionHandoff = nil
+    engine._pendingFreshMapEntry = false
     -- Unconditionally restore the engine functions to the vanilla originals
     -- captured at first install time, regardless of whether an external mod
     -- (e.g. Followers EX) has wrapped on top. Without this the equality
@@ -3383,7 +3201,7 @@ function ControlEngine:install()
     engine:_restoreOverworldUpdateWrap()
     engine._mapExitSnapshot = nil
     engine._pendingConnectionHandoff = nil
-    engine._pendingSpawnAtPlayer = false
+    engine._pendingFreshMapEntry = false
     engine._trailerUpdateOwner = nil
     if rawget(PF, Constants.CONTROL_ENGINE_STATE_KEY) == restoreState then
       rawset(PF, Constants.CONTROL_ENGINE_STATE_KEY, nil)
