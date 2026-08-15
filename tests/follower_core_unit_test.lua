@@ -106,6 +106,38 @@ do
 end
 
 ----------------------------------------------------------------
+-- Evolution preserves selection and refreshes the species-bearing key
+----------------------------------------------------------------
+do
+  saveStore = {}
+  local state = State.new(V.mod)
+  local selection = Selection.new(V.mod, state)
+  local bulbasaur = {
+    species = "BULBASAUR", otId = 42, catchRate = 45, hp = 24,
+    dvs = { attack = 9, defense = 8, speed = 7, special = 6 },
+  }
+  local ivysaur = {
+    species = "IVYSAUR", otId = 42, catchRate = 45, hp = 31,
+    dvs = { attack = 9, defense = 8, speed = 7, special = 6 },
+  }
+  local other = {
+    species = "PIDGEY", otId = 84, catchRate = 255, hp = 20,
+    dvs = { attack = 1, defense = 2, speed = 3, special = 4 },
+  }
+  state:setSelection(Selection.monFingerprint(bulbasaur), 1)
+  local game = { save = { party = { ivysaur, other } } }
+  local active, slot = selection:getActiveFollowerMon(game, true)
+  eq(active, ivysaur, "evolution retains selected follower identity")
+  eq(slot, 1, "evolution retains selected follower slot")
+  eq(state.selectedMonKey, Selection.monFingerprint(ivysaur),
+    "evolution refreshes persisted follower fingerprint")
+  game.save.party = { other, ivysaur }
+  active, slot = selection:getActiveFollowerMon(game, true)
+  eq(active, ivysaur, "evolved selection survives later party reorder")
+  eq(slot, 2, "evolved selection tracks its reordered slot")
+end
+
+----------------------------------------------------------------
 -- Selection persistence + slot fallback
 ----------------------------------------------------------------
 do

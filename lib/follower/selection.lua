@@ -50,7 +50,15 @@ local function fingerprintsMatch(stored, mon)
   if not stored or not mon then return false end
   if monFingerprint(mon) == stored then return true end
   -- Accept legacy keys missing species.
-  if monFingerprintLegacy(mon) == stored then return true end
+  local currentLegacy = monFingerprintLegacy(mon)
+  if currentLegacy == stored then return true end
+  -- Evolution changes species but preserves the remaining identity fields.
+  -- Compare a stored full key's six-field tail to the legacy fingerprint,
+  -- then let the caller refresh the key to the evolved species. This is no
+  -- weaker than the legacy keys already accepted above.
+  local storedLegacy = type(stored) == "string"
+    and stored:match("^[^:]+:(.+)$") or nil
+  if storedLegacy and currentLegacy == storedLegacy then return true end
   return false
 end
 
@@ -83,6 +91,10 @@ function Selection:getActiveFollowerMon(game, needHealthy)
     local atSlot = selSlot and party[selSlot]
     if atSlot and fingerprintsMatch(selKey, atSlot)
         and (not needHealthy or healthy(atSlot)) then
+      local key = monFingerprint(atSlot)
+      if key and key ~= selKey then
+        self.state:setSelection(key, selSlot)
+      end
       return atSlot, selSlot
     end
     for i, mon in ipairs(party) do
