@@ -847,23 +847,22 @@ function ControlEngine:partyTrailMons(game)
   local leader, leadSrc = self:getLeaderMon(game)
   local leadIdx = self:_leaderPartyIndex(game, leader, leadSrc)
   local leadKey = ControlEngine.monIdentityKey(leader)
-  -- Detect when the active leader is a stand-in for a fainted selected
-  -- mon — the substitute only appears at the player's feet, not in the
-  -- trail, so it doesn't look like a duplicate.
-  --
-  -- NOTE: selKey is Selection's monFingerprint (colon-separated
-  -- species:otId:dv:...), NOT ControlEngine.monIdentityKey (pipe-separated
-  -- species|level|nickname|otId|...).  Comparing them directly never
-  -- matches even for the same mon, which always flagged a substitute and
-  -- dropped the leader trailer in Red/Blue (no stock Pikachu renders it).
-  -- Compare the leader's own fingerprint in the selection format instead.
-  local selKey = self.selection and self.selection.state
-    and self.selection.state.selectedMonKey
+  -- Detect when the active leader is a temporary stand-in for a selected mon
+  -- that is still in the party but fainted. Ask Selection to resolve without
+  -- the health filter: it returns the selected fainted mon in that case, but
+  -- falls through to the normal slot/party fallback when the persisted
+  -- selection is stale (for example after replacing the whole party). A raw
+  -- fingerprint mismatch cannot distinguish those two states and incorrectly
+  -- hid slot 1 whenever an old selected-mon key survived in the save.
   local leadIsSubstitute = false
-  if selKey and leader and self.selection
-     and type(self.selection.monFingerprint) == "function" then
-    local leadFp = self.selection.monFingerprint(leader)
-    leadIsSubstitute = leadFp ~= nil and leadFp ~= selKey
+  if leader and self.selection
+     and type(self.selection.getActiveFollowerMon) == "function" then
+    local ok, selectedOrFallback = pcall(
+      self.selection.getActiveFollowerMon, self.selection, game, false)
+    local healthy = self.selection.healthy
+    leadIsSubstitute = ok and selectedOrFallback ~= nil
+      and selectedOrFallback ~= leader and type(healthy) == "function"
+      and not healthy(selectedOrFallback)
   end
   local front = self:isPokemonFront(game)
 

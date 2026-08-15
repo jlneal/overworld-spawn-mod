@@ -182,6 +182,67 @@ local function makeEngine(count)
 end
 
 ----------------------------------------------------------------
+-- A stale selected-mon key must not hide the healthy slot-1 fallback
+----------------------------------------------------------------
+do
+  local lead = { species = "DUSKULL", hp = 25 }
+  local second = { species = "IGGLYBUFF", hp = 47 }
+  local game = {
+    save = {
+      party = { lead, second },
+      followerPartyIndex = 1,
+      pokepcFollowerCount = 2,
+      pokepcControlMode = "follow",
+    },
+  }
+  local engine = makeEngine(2)
+  engine.selection = {
+    state = { selectedMonKey = "BULBASAUR:old-party-identity" },
+    healthy = function(mon) return mon and (mon.hp or 0) > 0 end,
+    getActiveFollowerMon = function(_, _, _)
+      -- Selection's real stale-key path falls through to followerPartyIndex.
+      return lead, 1
+    end,
+  }
+  local trail = engine:partyTrailMons(game)
+  eq(#trail, 2, "stale selection retains complete trainer-led trail")
+  eq(trail[1] and trail[1].mon, lead,
+    "stale selection does not hide healthy slot-1 fallback")
+  eq(trail[2] and trail[2].mon, second,
+    "stale selection preserves remaining party order")
+end
+
+----------------------------------------------------------------
+-- A genuinely fainted selection still uses a hidden temporary substitute
+----------------------------------------------------------------
+do
+  local selected = { species = "BULBASAUR", hp = 0 }
+  local substitute = { species = "RATTATA", hp = 12 }
+  local trailing = { species = "PIDGEY", hp = 10 }
+  local game = {
+    save = {
+      party = { selected, substitute, trailing },
+      followerPartyIndex = 1,
+      pokepcFollowerCount = 3,
+      pokepcControlMode = "follow",
+    },
+  }
+  local engine = makeEngine(3)
+  engine.selection = {
+    state = { selectedMonKey = "BULBASAUR:current-party-identity" },
+    healthy = function(mon) return mon and (mon.hp or 0) > 0 end,
+    getActiveFollowerMon = function(_, _, needHealthy)
+      if needHealthy then return substitute, 2 end
+      return selected, 1
+    end,
+  }
+  local trail = engine:partyTrailMons(game)
+  eq(#trail, 1, "fainted selection does not duplicate temporary substitute")
+  eq(trail[1] and trail[1].mon, trailing,
+    "ordinary healthy party member still trails temporary substitute")
+end
+
+----------------------------------------------------------------
 -- Install: OverworldController owns trailer updates
 ----------------------------------------------------------------
 do
